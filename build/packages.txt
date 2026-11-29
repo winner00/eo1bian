@@ -5,6 +5,7 @@ dbus
 kmod
 libpam-systemd
 initramfs-tools
+lz4
 busybox
 linux-image-armmp
 firmware-ti-connectivity
