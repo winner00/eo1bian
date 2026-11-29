@@ -62,7 +62,7 @@ if [ "$SKIP_KERNEL" = "1" ]; then
 	rm -rf "$OUT_POSIX/kernel"
 else
 	echo "==> [1/5] Cross-building custom EO1 kernel and device tree"
-	if ! docker ps --format '{{.Names}}' | grep -qx "eo1kbuild"; then
+	if ! docker exec eo1kbuild test -f /config-armmp >/dev/null 2>&1; then
 		docker rm -f eo1kbuild >/dev/null 2>&1 || true
 		docker run -d --name eo1kbuild --platform linux/amd64 debian:bookworm sleep infinity >/dev/null
 		docker cp "$ROOT/build/debian.sources" eo1kbuild:/etc/apt/sources.list.d/debian.sources
@@ -79,6 +79,7 @@ else
 			tar -xaf /usr/src/linux-source-6.1.tar.xz -C /src
 			mkdir -p /tmp/kcfg && cd /tmp/kcfg
 			PKG=$(apt-cache depends linux-image-armmp:armhf | awk '/Depends: linux-image-6\.1/{print $2; exit}')
+			PKG="${PKG%%:*}"
 			apt-get download -qq "${PKG}:armhf" >/dev/null
 			dpkg-deb -x "${PKG}"_*.deb /tmp/kcfg/x
 			cp /tmp/kcfg/x/boot/config-6.1.*-armmp /config-armmp
