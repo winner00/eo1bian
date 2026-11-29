@@ -72,7 +72,7 @@ else
 			dpkg --add-architecture armhf
 			apt-get update -qq >/dev/null
 			apt-get install -y -qq --no-install-recommends \
-				linux-source-6.1 firmware-ti-connectivity crossbuild-essential-armhf \
+				build-essential linux-source-6.1 firmware-ti-connectivity crossbuild-essential-armhf \
 				bc bison flex libssl-dev libelf-dev device-tree-compiler \
 				lz4 python3 cpio kmod xz-utils gawk rsync >/dev/null
 			mkdir -p /src
@@ -89,6 +89,8 @@ else
 				cp /lib/firmware/ti-connectivity/wl127x-nvs.bin /lib/firmware/ti-connectivity/wl1271-nvs.bin
 			fi
 EOF
+	elif ! docker exec eo1kbuild command -v gcc >/dev/null 2>&1; then
+		docker exec eo1kbuild bash -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >/dev/null'
 	fi
 	bash "$ROOT_POSIX/build/kernel-build.sh"
 	if [ "$KEEP_CONTAINERS" = "0" ]; then
