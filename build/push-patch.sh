@@ -20,5 +20,5 @@ sudo eo1-stick-write --put /tmp/10-eo1.tar.gz $S/patches/10-eo1.tar.gz
 sudo md5sum /tmp/10-eo1.tar.gz $S/patches/10-eo1.tar.gz | cut -c1-12
 echo "patch on the boot partition: $(sudo tar -tzf $S/patches/10-eo1.tar.gz | grep -c -v /$) files"   # root-only FAT'
 if [ "${1:-}" = "--restart" ]; then
-	"$SSH" 'sudo systemctl restart eo1-agent eo1-buttons eo1-kiosk; sleep 3; systemctl is-active eo1-agent eo1-buttons eo1-kiosk | tr "\n" " "; echo'
+	"$SSH" 'P=eo1-kiosk; [ -e /run/eo1-player-native ] && P=eo1-player; sudo systemctl restart eo1-agent eo1-buttons "$P"; sleep 3; systemctl is-active eo1-agent eo1-buttons "$P" | tr "\n" " "; echo'
 fi

@@ -11,8 +11,9 @@
  * Prints "playing" when the stream starts and "loop <n>" at every pass; exits 1 on a pipeline error.
  * SIGUSR1 = finish: play to the end of the current pass and exit 0 (the player then cross-fades from the
  * poster, which for a seamless loop is the frame that follows the last one); SIGTERM = stop at once.
- * Build: gcc -O2 -o eo1-video eo1-video.c $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0)
+ * Build: gcc -O2 -o eo1-video eo1-video.c $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 libdrm)
  */
+#include <glib-unix.h>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
@@ -29,7 +30,7 @@ static GstElement *play;
 static GMainLoop *loop;
 static GPtrArray *aus;          /* GstBuffer* access units of one pass, in decode order */
 static GstClockTime period;     /* clip length: the timestamp offset per pass */
-static volatile int stop_flag, finish_flag;
+static gint stop_flag, finish_flag;
 static int failed;
 
 /* Wait (up to 2 s) until a CRTC is scanning out. When eo1-show lets go, the kernel restores fbdev at the last
@@ -95,6 +96,7 @@ static int load(const char *path, GstCaps **caps)
 	g_free(loc);
 	if (!p) {
 		fprintf(stderr, "ERROR: %s\n", err ? err->message : "parse");
+		g_clear_error(&err);
 		return -1;
 	}
 	GstAppSink *sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(p), "s"));
@@ -110,13 +112,11 @@ static int load(const char *path, GstCaps **caps)
 		if (GST_CLOCK_TIME_IS_VALID(pts)) {
 			if (!GST_CLOCK_TIME_IS_VALID(first) || pts < first)
 				first = pts;
-			if (GST_CLOCK_TIME_IS_VALID(d)) {
+			if (GST_CLOCK_TIME_IS_VALID(d))
 				dur_guess = d;
-				if (pts + d > end)
-					end = pts + d;
-			} else if (pts > end) {
-				end = pts;
-			}
+			GstClockTime e2 = pts + (GST_CLOCK_TIME_IS_VALID(d) ? d : dur_guess);
+			if (e2 > end)
+				end = e2;
 		}
 		g_ptr_array_add(aus, gst_buffer_ref(b));
 		gst_sample_unref(s);
@@ -128,18 +128,16 @@ static int load(const char *path, GstCaps **caps)
 		fprintf(stderr, "ERROR: no video in %s\n", path);
 		return -1;
 	}
-	period = end - first;
-	if (end == first + 0 || period == 0)
-		period = dur_guess * aus->len;
+	period = end > first ? end - first : dur_guess * aus->len;
 	return 0;
 }
 
 static gpointer feeder(gpointer data)
 {
 	GstAppSrc *src = GST_APP_SRC(data);
-	for (guint64 n = 0; !stop_flag; n++) {
+	for (guint64 n = 0; !g_atomic_int_get(&stop_flag); n++) {
 		GstClockTime off = n * period;
-		for (guint i = 0; i < aus->len && !stop_flag; i++) {
+		for (guint i = 0; i < aus->len && !g_atomic_int_get(&stop_flag); i++) {
 			GstBuffer *b = gst_buffer_copy(g_ptr_array_index(aus, i));   /* shares the memory, own metadata */
 			if (GST_BUFFER_PTS_IS_VALID(b))
 				GST_BUFFER_PTS(b) += off;
@@ -148,12 +146,12 @@ static gpointer feeder(gpointer data)
 			if (i == 0 && n > 0)
 				GST_BUFFER_FLAG_UNSET(b, GST_BUFFER_FLAG_DISCONT);
 			if (gst_app_src_push_buffer(src, b) != GST_FLOW_OK) {
-				stop_flag = 1;
+				g_atomic_int_set(&stop_flag, 1);
 				break;
 			}
 		}
 		printf("loop %llu\n", (unsigned long long)n + 1);
-		if (finish_flag && !stop_flag) {      /* SIGUSR1: end after this pass; its last frame stays up */
+		if (g_atomic_int_get(&finish_flag) && !g_atomic_int_get(&stop_flag)) {      /* SIGUSR1: end after this pass; its last frame stays up */
 			gst_app_src_end_of_stream(src);
 			break;
 		}
@@ -161,10 +159,11 @@ static gpointer feeder(gpointer data)
 	return NULL;
 }
 
-static void on_finish(int sig)
+static gboolean on_finish(gpointer data)
 {
-	(void)sig;
-	finish_flag = 1;
+	(void)data;
+	g_atomic_int_set(&finish_flag, 1);
+	return G_SOURCE_CONTINUE;
 }
 
 static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer data)
@@ -185,11 +184,12 @@ static gboolean on_bus(GstBus *bus, GstMessage *m, gpointer data)
 	return TRUE;
 }
 
-static void on_term(int sig)
+static gboolean on_term(gpointer data)
 {
-	(void)sig;
-	stop_flag = 1;
+	(void)data;
+	g_atomic_int_set(&stop_flag, 1);
 	g_main_loop_quit(loop);
+	return G_SOURCE_REMOVE;
 }
 
 int main(int argc, char **argv)
@@ -226,6 +226,7 @@ int main(int argc, char **argv)
 					  "kmssink name=sink driver-name=imx-drm", &err);
 	if (!play) {
 		fprintf(stderr, "ERROR: %s\n", err ? err->message : "parse");
+		g_clear_error(&err);
 		return 1;
 	}
 	GstElement *src = gst_bin_get_by_name(GST_BIN(play), "src");
@@ -233,14 +234,14 @@ int main(int argc, char **argv)
 	loop = g_main_loop_new(NULL, FALSE);
 	GstBus *bus = gst_element_get_bus(play);
 	gst_bus_add_watch(bus, on_bus, NULL);
-	signal(SIGTERM, on_term);
-	signal(SIGINT, on_term);
-	signal(SIGUSR1, on_finish);
+	g_unix_signal_add(SIGTERM, on_term, NULL);
+	g_unix_signal_add(SIGINT, on_term, NULL);
+	g_unix_signal_add(SIGUSR1, on_finish, NULL);
 	if (wait) {
 		char go[64];
 		printf("loaded\n");
 		if (!fgets(go, sizeof go, stdin))
-			go[0] = 0;
+			return 0;
 	}
 	if (!modeset) {
 		wait_display();
@@ -266,7 +267,7 @@ int main(int argc, char **argv)
 	printf("playing %u access units, %.3f s per pass\n", aus->len, period / 1e9);
 	GThread *t = g_thread_new("feeder", feeder, src);
 	g_main_loop_run(loop);
-	stop_flag = 1;
+	g_atomic_int_set(&stop_flag, 1);
 	gst_element_set_state(play, GST_STATE_NULL);   /* unblocks a push waiting in the feeder */
 	g_thread_join(t);
 	gst_object_unref(src);

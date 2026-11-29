@@ -14,16 +14,38 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
+
+static void close_fb2(int fd, drmModeFB2 *fb)
+{
+	if (!fb)
+		return;
+	for (int i = 0; i < 4; i++) {
+		uint32_t h = fb->handles[i];
+		if (!h)
+			continue;
+		int dup = 0;
+		for (int j = 0; j < i; j++)
+			if (fb->handles[j] == h)
+				dup = 1;
+		if (!dup) {
+			struct drm_gem_close gc = {.handle = h};
+			drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+		}
+	}
+	drmModeFreeFB2(fb);
+}
 
 static double now_ms(void)
 {
@@ -45,6 +67,10 @@ static uint32_t scanout_fb(int fd)
 		if (c && c->mode_valid && c->buffer_id)
 			crtc_id = c->crtc_id;
 		drmModeFreeCrtc(c);
+	}
+	if (!crtc_id) {
+		drmModeFreeResources(res);
+		return 0;
 	}
 	uint32_t fb = 0;
 	int best = -1;
@@ -94,13 +120,17 @@ static int grab(int fd, const char *path, double t)
 	drmModeFB2 *fb = drmModeGetFB2(fd, fb_id);
 	if (!fb || !fb->handles[0]) {
 		fprintf(stderr, "GETFB2: %s (run as root)\n", strerror(errno));
+		close_fb2(fd, fb);
 		return -1;
 	}
 	uint32_t h = fb->height;
 	/* bytes needed: up to the end of the last plane (two planes at most here: NV12) */
 	uint64_t need = (uint64_t)fb->offsets[0] + (uint64_t)fb->pitches[0] * h;
-	if (fb->pitches[1])
-		need = (uint64_t)fb->offsets[1] + (uint64_t)fb->pitches[1] * ((h + 1) / 2);
+	if (fb->pitches[1]) {
+		uint64_t need1 = (uint64_t)fb->offsets[1] + (uint64_t)fb->pitches[1] * ((h + 1) / 2);
+		if (need1 > need)
+			need = need1;
+	}
 	/* dumb buffers (eo1-show) map through the DRM device; a video frame is a dmabuf imported from the VPU,
 	 * which only maps through its own dmabuf fd */
 	uint8_t *map = MAP_FAILED;
@@ -114,10 +144,26 @@ static int grab(int fd, const char *path, double t)
 		fprintf(stderr, "cannot map the framebuffer: %s\n", strerror(errno));
 		if (dfd >= 0)
 			close(dfd);
+		close_fb2(fd, fb);
 		return -1;
 	}
 	uint8_t *copy = malloc(need);      /* one fast pass over the (uncached) buffer, then write */
+	if (!copy) {
+		munmap(map, need);
+		if (dfd >= 0)
+			close(dfd);
+		close_fb2(fd, fb);
+		return -1;
+	}
+	if (dfd >= 0) {
+		struct dma_buf_sync s = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+		ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s);
+	}
 	memcpy(copy, map, need);
+	if (dfd >= 0) {
+		struct dma_buf_sync s = {.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
+		ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s);
+	}
 	munmap(map, need);
 	if (dfd >= 0)
 		close(dfd);
@@ -125,6 +171,7 @@ static int grab(int fd, const char *path, double t)
 	if (!f) {
 		perror(path);
 		free(copy);
+		close_fb2(fd, fb);
 		return -1;
 	}
 	char cc[5] = {fb->pixel_format & 0xff, (fb->pixel_format >> 8) & 0xff, (fb->pixel_format >> 16) & 0xff,
@@ -133,6 +180,12 @@ static int grab(int fd, const char *path, double t)
 		/* small RGB copy (every scale-th pixel, BT.601), for bursts over Wi-Fi */
 		uint32_t ow = fb->width / scale, oh = h / scale;
 		uint8_t *o = malloc((size_t)ow * oh * 3), *q = o;
+		if (!o) {
+			fclose(f);
+			free(copy);
+			close_fb2(fd, fb);
+			return -1;
+		}
 		for (uint32_t y = 0; y < oh; y++) {
 			for (uint32_t x = 0; x < ow; x++, q += 3) {
 				uint32_t sx = x * scale, sy = y * scale;
@@ -173,14 +226,8 @@ static int grab(int fd, const char *path, double t)
 	}
 	fclose(f);
 	free(copy);
-	struct drm_gem_close gc = {.handle = fb->handles[0]};
-	drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
-	if (fb->handles[1] && fb->handles[1] != fb->handles[0]) {
-		gc.handle = fb->handles[1];
-		drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
-	}
 	printf("%s %s %ux%u %.0f ms\n", path, cc, fb->width, h, t);
-	drmModeFreeFB2(fb);
+	close_fb2(fd, fb);
 	return 0;
 }
 
@@ -200,7 +247,7 @@ static void planes(int fd)
 			if (pp && !strcmp(pp->name, "type"))
 				type = props->prop_values[k] == DRM_PLANE_TYPE_OVERLAY ? "overlay" :
 				       props->prop_values[k] == DRM_PLANE_TYPE_PRIMARY ? "primary" : "cursor";
-			if (pp && p->possible_crtcs & 1)
+			if (pp && (p->possible_crtcs & 1))
 				printf("  plane %u prop %s = %llu\n", p->plane_id, pp->name,
 				       (unsigned long long)props->prop_values[k]);
 			drmModeFreeProperty(pp);
@@ -212,7 +259,7 @@ static void planes(int fd)
 			if (fb) {
 				snprintf(cc, sizeof cc, "%c%c%c%c", fb->pixel_format & 0xff, (fb->pixel_format >> 8) & 0xff,
 					 (fb->pixel_format >> 16) & 0xff, (fb->pixel_format >> 24) & 0xff);
-				drmModeFreeFB2(fb);
+				close_fb2(fd, fb);
 			}
 		}
 		printf("plane %u %s crtc %u fb %u %s at %d,%d possible_crtcs %#x formats %u\n", p->plane_id, type, p->crtc_id,

@@ -7,7 +7,7 @@
 # already writable and the command just runs.
 # Exit code: the command's, or 1 when the FAT could not be made writable, or read-only again afterwards.
 STICK=/media/eo1usb
-mountpoint -q "$STICK" || { echo "eo1-stick-write: $STICK is not mounted, nothing written" >&2; exit 0; }
+mountpoint -q "$STICK" || { echo "eo1-stick-write: $STICK is not mounted, nothing written" >&2; exit 1; }
 if [ "${1:-}" = "--put" ]; then
 	# copy next to the target, flush, rename over it: a power cut or a full partition leaves the old file or
 	# the new one, never a truncated one (cp -f truncates the target first)

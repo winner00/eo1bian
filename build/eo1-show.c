@@ -45,16 +45,36 @@ static double now(void)
 
 static int make_buf(struct buf *b)
 {
+	memset(b, 0, sizeof *b);
+	b->map = MAP_FAILED;
 	struct drm_mode_create_dumb c = {.width = mode.hdisplay, .height = mode.vdisplay, .bpp = 32};
 	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &c) < 0) return -1;
 	b->handle = c.handle;
 	b->pitch = c.pitch;
 	b->size = c.size;
-	if (drmModeAddFB(fd, mode.hdisplay, mode.vdisplay, 24, 32, b->pitch, b->handle, &b->fb)) return -1;
+	if (drmModeAddFB(fd, mode.hdisplay, mode.vdisplay, 24, 32, b->pitch, b->handle, &b->fb)) {
+		struct drm_mode_destroy_dumb d = {.handle = b->handle};
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+		b->handle = 0;
+		return -1;
+	}
 	struct drm_mode_map_dumb m = {.handle = b->handle};
-	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0) return -1;
+	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0) {
+		drmModeRmFB(fd, b->fb);
+		struct drm_mode_destroy_dumb d = {.handle = b->handle};
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+		b->fb = b->handle = 0;
+		return -1;
+	}
 	b->map = mmap(0, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
-	return b->map == MAP_FAILED ? -1 : 0;
+	if (b->map == MAP_FAILED) {
+		drmModeRmFB(fd, b->fb);
+		struct drm_mode_destroy_dumb d = {.handle = b->handle};
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+		b->fb = b->handle = 0;
+		return -1;
+	}
+	return 0;
 }
 
 static int setup(const char *card)
@@ -69,7 +89,7 @@ static int setup(const char *card)
 		if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) { conn = c; break; }
 		drmModeFreeConnector(c);
 	}
-	if (!conn) { fprintf(stderr, "no connected connector\n"); return -1; }
+	if (!conn) { fprintf(stderr, "no connected connector\n"); drmModeFreeResources(res); return -1; }
 	conn_id = conn->connector_id;
 	mode = conn->modes[0];
 	for (int i = 0; i < conn->count_modes; i++)
@@ -84,10 +104,21 @@ static int setup(const char *card)
 			if (enc->possible_crtcs & (1u << c)) crtc_id = res->crtcs[c];
 		drmModeFreeEncoder(enc);
 	}
-	if (!crtc_id) { fprintf(stderr, "no CRTC\n"); return -1; }
-	if (make_buf(&bufs[0]) || make_buf(&bufs[1])) { fprintf(stderr, "dumb buffers: %s\n", strerror(errno)); return -1; }
+	if (!crtc_id) { fprintf(stderr, "no CRTC\n"); drmModeFreeConnector(conn); drmModeFreeResources(res); return -1; }
+	if (make_buf(&bufs[0]) || make_buf(&bufs[1])) {
+		fprintf(stderr, "dumb buffers: %s\n", strerror(errno));
+		drmModeFreeConnector(conn);
+		drmModeFreeResources(res);
+		return -1;
+	}
 	fsize = (size_t)mode.hdisplay * mode.vdisplay * 4;
 	cur = calloc(1, fsize);
+	if (!cur) {
+		fprintf(stderr, "out of memory\n");
+		drmModeFreeConnector(conn);
+		drmModeFreeResources(res);
+		return -1;
+	}
 	memset(bufs[0].map, 0, bufs[0].size);
 	front = 0;
 	/* no modeset here: the first present() does it with the first picture, so what is on the panel (the
@@ -96,6 +127,8 @@ static int setup(const char *card)
 	drmModeFreeResources(res);
 	return 0;
 }
+
+static int flip_pending;
 
 static void flip_handler(int f, unsigned int seq, unsigned int s, unsigned int us, void *data)
 {
@@ -108,7 +141,7 @@ static int crtc_set;
 /* present the back buffer, wait for the flip (vsync); the first call sets the mode */
 static void present(void)
 {
-	int back = front ^ 1, pending = 1;
+	int back = front ^ 1;
 	if (!crtc_set) {
 		if (drmModeSetCrtc(fd, crtc_id, bufs[back].fb, 0, 0, &conn_id, 1, &mode))
 			fprintf(stderr, "SetCrtc: %s\n", strerror(errno));
@@ -116,17 +149,21 @@ static void present(void)
 		front = back;
 		return;
 	}
-	if (drmModePageFlip(fd, crtc_id, bufs[back].fb, DRM_MODE_PAGE_FLIP_EVENT, &pending) == 0) {
-		drmEventContext ev = {.version = 2, .page_flip_handler = flip_handler};
-		while (pending) {
+	drmEventContext ev = {.version = 2, .page_flip_handler = flip_handler};
+	flip_pending = 1;
+	if (drmModePageFlip(fd, crtc_id, bufs[back].fb, DRM_MODE_PAGE_FLIP_EVENT, &flip_pending) == 0) {
+		while (flip_pending) {
 			fd_set fds;
 			FD_ZERO(&fds);
 			FD_SET(fd, &fds);
 			struct timeval tv = {1, 0};
-			if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0) break;
+			int r = select(fd + 1, &fds, NULL, NULL, &tv);
+			if (r < 0 && errno == EINTR) continue;
+			if (r <= 0) break;
 			drmHandleEvent(fd, &ev);
 		}
 	} else {
+		flip_pending = 0;
 		drmModeSetCrtc(fd, crtc_id, bufs[back].fb, 0, 0, &conn_id, 1, &mode);
 	}
 	front = back;
@@ -140,17 +177,19 @@ static void put_rows(const uint8_t *src)
 	for (int y = 0; y < mode.vdisplay; y++) memcpy(b->map + (size_t)y * b->pitch, src + y * row, row);
 }
 
-static void blend_rows(const uint8_t *a, const uint8_t *bsrc, uint32_t k)
+static void blend_rows(const uint8_t *restrict a, const uint8_t *restrict bsrc, uint32_t k)
 {
 	struct buf *b = &bufs[front ^ 1];
 	size_t row = (size_t)mode.hdisplay * 4;
 	uint32_t ik = 256 - k;
 	static uint8_t *line;
 	if (!line) line = malloc(row);
+	if (!line) return;
+	uint8_t *restrict dst = line;
 	for (int y = 0; y < mode.vdisplay; y++) {
-		const uint8_t *pa = a + y * row, *pb = bsrc + y * row;
-		for (size_t i = 0; i < row; i++) line[i] = (uint8_t)((pa[i] * ik + pb[i] * k) >> 8);
-		memcpy(b->map + (size_t)y * b->pitch, line, row);	/* sequential writes into write-combined memory */
+		const uint8_t *restrict pa = a + y * row, *restrict pb = bsrc + y * row;
+		for (size_t i = 0; i < row; i++) dst[i] = (uint8_t)((pa[i] * ik + pb[i] * k) >> 8);
+		memcpy(b->map + (size_t)y * b->pitch, dst, row);	/* sequential writes into write-combined memory */
 	}
 }
 
@@ -167,9 +206,9 @@ static uint8_t *load(const char *path)
 
 static void show(const char *path, int fade_ms)
 {
-	double t0 = now();
 	uint8_t *img = load(path);
 	if (!img) { printf("error cannot read %s (need %zu bytes)\n", path, fsize); return; }
+	double t0 = now();
 	int frames = 0;
 	if (fade_ms > 0) {
 		int n = fade_ms * 25 / 1000;
@@ -186,8 +225,8 @@ static void show(const char *path, int fade_ms)
 	put_rows(img);
 	present();
 	frames++;
-	memcpy(cur, img, fsize);
-	free(img);
+	free(cur);
+	cur = img;
 	printf("ok %d %d\n", frames, (int)((now() - t0) * 1000));
 }
 

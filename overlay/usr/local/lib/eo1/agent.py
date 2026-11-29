@@ -207,6 +207,8 @@ class LightSensor:
     def word(self, reg):
         os.write(self.fd, bytes([0xA0 | reg]))          # command + word protocol
         b = os.read(self.fd, 2)
+        if len(b) != 2:
+            raise OSError("short I2C read from APDS9300 (%d bytes)" % len(b))
         return b[0] | b[1] << 8
 
     def lux(self):
@@ -270,19 +272,28 @@ def auto_thread():
             continue
         t = auto_curve(AUTO["lux"], AUTO["curve"]) + AUTO["offset"] * 2.55
         t = int(round(min(max(t, AUTO["min"] * 2.55), max(AUTO["max"], AUTO["min"]) * 2.55)))
+        cap = night_cap()
+        if cap is not None:
+            t = min(t, cap)
         if target is None or abs(t - target) >= 3 or (t != target and (t <= 12 or target <= 12)):
             target = t
         if cur is None:
             cur = current_brightness() or target
-        end = time.time() + 0.5
-        while cur != target and time.time() < end and AUTO["on"]:
+        if cap is not None and cur > cap:
+            cur = cap
+        end = time.monotonic() + 0.5
+        while cur != target and time.monotonic() < end and AUTO["on"]:
             cur += 1 if cur < target else -1
             if cur == 8:
                 cur += 1 if target > 8 else -1
-            write_level(cur)
-            AUTO["level"] = cur
+            with SCREEN_LOCK:
+                if not AUTO["on"] or not screen_is_on():
+                    target, cur = None, None
+                    break
+                write_level(cur)
+                AUTO["level"] = cur
             time.sleep(0.055)
-        time.sleep(max(0.0, end - time.time()))
+        time.sleep(max(0.0, end - time.monotonic()))
 
 
 # ------------------------------------------------------------------ the frame's own control page and uploads
@@ -524,18 +535,27 @@ def album_sheet(album, limit=80):
             "img": base64.b64encode(open(cache, "rb").read()).decode()}
 
 
+HIDDEN_LOCK = threading.RLock()
+INSTALL_LOCK = threading.Lock()
+UPDATE_LOCK = threading.Lock()
+CMD_LOCK = threading.Lock()
+
+
 def hidden_save(items):
-    with open(HIDDEN + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(items, f, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(HIDDEN + ".tmp", HIDDEN)
+    with HIDDEN_LOCK:
+        with open(HIDDEN + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(HIDDEN + ".tmp", HIDDEN)
 
 
 def player_local_cmd(cmd):
     """next/prev for the player's own slideshow (gallery or uploads), then wake it"""
-    with open(PLAYER_CMD, "w") as f:
-        f.write(cmd)
+    with CMD_LOCK:
+        with open(PLAYER_CMD + ".tmp", "w") as f:
+            f.write(cmd)
+        os.replace(PLAYER_CMD + ".tmp", PLAYER_CMD)
     pid = native_player()
     if pid:
         try:
@@ -987,7 +1007,10 @@ class H(BaseHTTPRequestHandler):
         self.reply(204, "", body=b"")
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.reply(400, "Invalid Content-Length")
         u = urllib.parse.urlparse(self.path)
         m = re.fullmatch(r"/pair/(\d{4})", u.path)
         if m:                                     # a computer sends its public key with the one-time code
@@ -1121,6 +1144,7 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, cmd.capitalize())
         if cmd == "status":
             ps = player_status() or {}
+            settings = load_settings()
             try:
                 gal = os.path.join("/media/eo1gallery", open("/media/eo1gallery/active").read().strip())
                 n_gal = len(json.load(open(os.path.join(gal, "manifest.json"))).get("items", []))
@@ -1133,19 +1157,17 @@ class H(BaseHTTPRequestHandler):
                 "wanted": STATE["brightness"], "nightCap": night_cap(), "auto": AUTO["on"],
                 "autoCurve": AUTO["curve"], "lux": AUTO["lux"],
                 "autoMin": AUTO["min"], "autoMax": AUTO["max"], "autoOffset": AUTO["offset"],
-                "schedule": load_settings().get("schedule", {"enabled": False, "windows": []}),
-                "interval": load_settings().get("interval", 0), "offMode": off_mode(), "source": c.get("source", "auto"), "serverSet": bool(c.get("server")),
+                "schedule": settings.get("schedule", {"enabled": False, "windows": []}),
+                "interval": settings.get("interval", 0), "offMode": off_mode(), "source": c.get("source", "auto"), "serverSet": bool(c.get("server")),
                 "githubRepo": c.get("github_repo", ""), "galleryItems": n_gal,
                 "immich": {"url": c.get("immich_url", ""), "albums": len([a for a in c.get("immich_albums", "").split(",") if a]),
                            "albumIds": [a for a in c.get("immich_albums", "").split(",") if a],
                            "key": os.path.exists(IMMICH_KEY)}, "uploads": uploads_index(),
                 "hidden": hidden_list(),
-                "titles": bool((lambda: json.load(open("/media/eo1gallery/settings.json")))().get("titles"))
-                if os.path.exists("/media/eo1gallery/settings.json") else False,
-                "titleFont": (lambda: json.load(open("/media/eo1gallery/settings.json")))().get("font", "sans")
-                if os.path.exists("/media/eo1gallery/settings.json") else "sans",
-                "edges": load_settings().get("edges", "blur"),
-                "shuffle": load_settings().get("shuffle"),
+                "titles": bool(settings.get("titles")),
+                "titleFont": settings.get("font", "sans"),
+                "edges": settings.get("edges", "blur"),
+                "shuffle": settings.get("shuffle"),
                 "remote": ts_status(),
                 **albums_info(),
                 "liveRemote": {k: v for k, v in ntfyremote.info().items() if k != "link"},
@@ -1167,26 +1189,19 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue())
         if cmd == "titles":
             # titles on the pictures (lower left, TV screensaver style): kept on the frame
-            path = "/media/eo1gallery/settings.json"
-            try:
-                cur = json.load(open(path, encoding="utf-8"))
-            except (OSError, ValueError):
-                cur = {}
-            if q.get("font"):                      # the title font: sans (Inter), eo (Jost) or serif (Fraunces)
-                if q["font"] not in ("sans", "eo", "serif"):
-                    return self.reply(400, "font: sans, eo or serif")
-                cur["font"] = q["font"]
-            elif q.get("edges"):                   # around pictures that do not fill the panel: blur, mat or black
-                if q["edges"] not in ("blur", "mat", "black"):
-                    return self.reply(400, "edges: blur, mat or black")
-                cur["edges"] = q["edges"]
-            else:
-                cur["titles"] = q.get("value", "on").lower() in ("on", "1", "true", "yes")
-            with open(path + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(cur, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(path + ".tmp", path)
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                if q.get("font"):                      # the title font: sans (Inter), eo (Jost) or serif (Fraunces)
+                    if q["font"] not in ("sans", "eo", "serif"):
+                        return self.reply(400, "font: sans, eo or serif")
+                    cur["font"] = q["font"]
+                elif q.get("edges"):                   # around pictures that do not fill the panel: blur, mat or black
+                    if q["edges"] not in ("blur", "mat", "black"):
+                        return self.reply(400, "edges: blur, mat or black")
+                    cur["edges"] = q["edges"]
+                else:
+                    cur["titles"] = q.get("value", "on").lower() in ("on", "1", "true", "yes")
+                save_settings(cur)
             player_local_cmd("refresh")           # the picture on screen again, with or without its title
             return self.reply(200, "Titles %s, font %s" % ("on" if cur.get("titles") else "off", cur.get("font", "sans")))
         if cmd in ("hide", "unhide"):
@@ -1196,11 +1211,12 @@ class H(BaseHTTPRequestHandler):
             iid = q.get("id") or str((player_status() or {}).get("id", ""))
             if not iid.startswith("local-"):
                 return self.reply(400, "only items of the frame's own slideshow can be hidden here")
-            items = [e for e in hidden_list() if e["id"] != iid]
-            if cmd == "hide":
-                title = q.get("title") or item_titles().get(iid) or (player_status() or {}).get("title") or ""
-                items.append({"id": iid, "title": title, "at": int(time.time())})
-            hidden_save(items)
+            with HIDDEN_LOCK:
+                items = [e for e in hidden_list() if e["id"] != iid]
+                if cmd == "hide":
+                    title = q.get("title") or item_titles().get(iid) or (player_status() or {}).get("title") or ""
+                    items.append({"id": iid, "title": title, "at": int(time.time())})
+                hidden_save(items)
             if cmd == "hide" and str((player_status() or {}).get("id")) == iid:
                 player_local_cmd("next")          # away from it at once
             return self.reply(200, "Hidden" if cmd == "hide" else "Shown again")
@@ -1221,12 +1237,12 @@ class H(BaseHTTPRequestHandler):
                 if on and found[0][2] not in on:
                     cur["albums"] = on + [found[0][2]]
                     save_settings(cur)
-            hid = hidden_list()
-            if any(e["id"] == iid for e in hid):      # written only when it was hidden: nothing else needs storage
-                hidden_save([e for e in hid if e["id"] != iid])
+            with HIDDEN_LOCK:
+                hid = hidden_list()
+                if any(e["id"] == iid for e in hid):  # written only when it was hidden: nothing else needs storage
+                    hidden_save([e for e in hid if e["id"] != iid])
             raw = iid[len("local-"):]
-            # the player picks up a changed album choice on its next look, then shows the picture
-            threading.Timer(0.3, player_local_cmd, args=("show:" + raw,)).start()
+            player_local_cmd("show:" + raw)
             return self.reply(200, "Showing " + (found[0][1] or "the picture"))
         if cmd == "albumSheet":
             # the small pictures of one album in one JPEG (the live remote's picture browser)
@@ -1264,6 +1280,8 @@ class H(BaseHTTPRequestHandler):
                 t = int(q.get("value", "0")) / 1000.0
             except ValueError:
                 return self.reply(400, "value: milliseconds since 1970")
+            if not 1704067200 <= t <= 4102444800:  # 2024-01-01 .. 2100-01-01
+                return self.reply(400, "value: timestamp out of range")
             ntp = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
                                  text=True, timeout=5).stdout.strip() == "yes"
             tz = q.get("tz", "")
@@ -1299,8 +1317,10 @@ class H(BaseHTTPRequestHandler):
             ranged = any(k in q for k in ("min", "max", "offset"))
             if "value" in q or not ranged:        # only the range sent: on/off stays as it is
                 AUTO["on"] = q.get("value", "on").lower() in ("on", "1", "true", "yes")
+            curve_changed = False
             if q.get("curve") in ("low", "default", "high"):
                 AUTO["curve"] = q["curve"]
+                curve_changed = True
             rng = {}
             for k, lo, hi in (("min", 0, 100), ("max", 1, 100), ("offset", -50, 50)):
                 if q.get(k) not in (None, ""):
@@ -1311,6 +1331,8 @@ class H(BaseHTTPRequestHandler):
             if rng:                               # the range is kept across reboots
                 AUTO.update(rng)
                 settings_set(auto={k: AUTO[k] for k in ("min", "max", "offset")})
+                if curve_changed:
+                    auto_save()
                 if "value" not in q:
                     return self.reply(200, "Automatic brightness range %d-%d %%, adjust %+d %%" % (
                         AUTO["min"], AUTO["max"], AUTO["offset"]))
@@ -1331,17 +1353,28 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(409, "Install works only while the EO1 runs from the USB stick")
             if q.get("confirm") != "yes":
                 return self.reply(400, "confirm=yes needed")
-            if os.path.exists("/run/eo1-install.json") and not json.load(open("/run/eo1-install.json")).get("done"):
-                return self.reply(409, "Already installing")
-            subprocess.Popen(["eo1-install-run"], start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with INSTALL_LOCK:
+                inst = read_install()
+                if inst and not inst.get("done") and not inst.get("error"):
+                    return self.reply(409, "Already installing")
+                with open("/run/eo1-install.json.tmp", "w") as f:
+                    json.dump({"step": 0, "total": 5, "text": "Starting install"}, f)
+                os.replace("/run/eo1-install.json.tmp", "/run/eo1-install.json")
+                subprocess.Popen(["eo1-install-run"], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return self.reply(200, "Installing: watch the EO1's screen (about 10 minutes)")
         if cmd == "update":
             # value=check: is there a newer release? value=apply: install it (trial boot, automatic rollback)
             v = q.get("value", "check")
             if v not in ("check", "apply"):
                 return self.reply(400, "value: check or apply")
-            r = subprocess.run(["eo1-update", v], capture_output=True, text=True, timeout=600)
+            if v == "apply" and not UPDATE_LOCK.acquire(blocking=False):
+                return self.reply(409, "An update is already running")
+            try:
+                r = subprocess.run(["eo1-update", v], capture_output=True, text=True, timeout=600)
+            finally:
+                if v == "apply":
+                    UPDATE_LOCK.release()
             try:
                 d = json.loads(r.stdout.strip().splitlines()[-1])
             except (ValueError, IndexError):
@@ -1476,6 +1509,7 @@ class H(BaseHTTPRequestHandler):
             if v < 0:
                 return self.reply(200, "Keeps this picture")
             return self.reply(200, "Each picture: %s" % ("as set in the gallery" if not v else
+                                                         "%d s" % v if v < 60 else
                                                          "%d min" % (v // 60) if v % 3600 else "%d h" % (v // 3600)))
         if cmd == "setUrl":
             return self.reply(200, "The native player has no start URL (ignored)")
@@ -1697,9 +1731,33 @@ def splash_images(jpeg_bytes, rotate):
     return {"bmp": bmp.getvalue(), "fb": raw, "jpeg": jpeg.getvalue(), "rgba": rgba}
 
 
+def _splash_source(c):
+    """Return (key, bytes) for the currently shown picture (LAN server or standalone local player), or (None, None)."""
+    srv = (c.get("server") or "").strip()
+    if srv:
+        base = srv.split("/frame")[0]
+        with urllib.request.urlopen(f"{base}/api/frame/state?scr={FB_H}x{FB_W}", timeout=5) as r:
+            st = json.load(r)
+        item = st.get("item") or {}
+        url = item.get("url") if item.get("type") in (None, "image") else item.get("poster")
+        if not url or st.get("blank"):
+            return None, None
+        return url, lambda: urllib.request.urlopen(base + url, timeout=20).read()
+    ps = player_status() or {}
+    url = str(ps.get("url") or "")
+    if not url.startswith("file://") or ps.get("showing") in ("blank", "setup", "welcome"):
+        return None, None
+    path = url[7:]
+    if path.endswith(".n2.eo1.mp4"):
+        path = path.replace("/vid/", "/img/")[:-len(".n2.eo1.mp4")] + ".poster.jpg"
+    if not os.path.isfile(path):
+        return None, None
+    return path, lambda: open(path, "rb").read()
+
+
 def splash_thread():
-    """Keep state/splash.bmp on the stick = the picture currently on the frame, so the next boot shows it ~2 s
-    after power-on (6x_bootscript). Asks the server what the frame shows; never touches the browser."""
+    """Keep state/splash.fb.gz and state/last.jpg on the boot partition = the picture currently on the frame,
+    so the next boot shows it ~2 s after power-on."""
     last_url, last_write = None, 0.0
     time.sleep(120)       # the image work (quantize + gzip, ~5 s CPU) must not compete with the boot
     while True:
@@ -1712,18 +1770,12 @@ def splash_thread():
             c = conf()
             if not os.path.isdir(STICK + "/state"):
                 continue
-            base = c["server"].split("/frame")[0]
-            with urllib.request.urlopen(f"{base}/api/frame/state?scr={FB_H}x{FB_W}", timeout=5) as r:
-                st = json.load(r)
-            item = st.get("item") or {}
-            # a video or GIF: its poster frame is what the frame shows first, so that is the splash
-            url = item.get("url") if item.get("type") in (None, "image") else item.get("poster")
-            if not url or st.get("blank"):
+            url, loader = _splash_source(c)
+            if not url:
                 continue
-            if url == last_url or (not now_wanted and time.time() - last_write < SPLASH_MIN_INTERVAL):
+            if url == last_url or (not now_wanted and last_write and time.monotonic() - last_write < SPLASH_MIN_INTERVAL):
                 continue
-            with urllib.request.urlopen(base + url, timeout=20) as r:
-                data = r.read()
+            data = loader()
             imgs = splash_images(data, c.get("rotate", "270"))
             # no splash.bmp any more: the EO1 U-Boot never shows it (2 MB on a 20 MB boot partition)
             names = {"fb": "splash.fb.gz", "jpeg": "last.jpg", "rgba": "splash.rgba.gz"}
@@ -1739,7 +1791,7 @@ def splash_thread():
                                  for n in names.values())
             rc, _, err = sh(["eo1-stick-write", "sh", "-c", script], timeout=120)
             if rc == 0:
-                last_url, last_write = url, time.time()
+                last_url, last_write = url, time.monotonic()
             else:  # e.g. the partition was full: never leave half-written .tmp files behind
                 sh(["eo1-stick-write", "sh", "-c", f"rm -f {STICK}/state/*.tmp"], timeout=60)
         except Exception:  # noqa - the splash is cosmetic; never let it kill the agent
@@ -1764,6 +1816,8 @@ def keys_thread():
                 if "mpr121" in name or "touchkey" in name or "gpio-keys" in name:
                     seen.add(path)
                     threading.Thread(target=key_loop, args=(dev,), daemon=True).start()
+                else:
+                    dev.close()
         except Exception:  # noqa
             pass
         time.sleep(10)
@@ -1776,11 +1830,13 @@ def key_loop(dev):
         if ev.type != evdev.ecodes.EV_KEY:
             continue
         if ev.value == 1:
-            down[ev.code] = time.time()
+            down[ev.code] = time.monotonic()
         elif ev.value == 0 and ev.code in down:
-            held = time.time() - down.pop(ev.code)
+            held = time.monotonic() - down.pop(ev.code)
             if held < 0.8:
                 manual_screen(not screen_is_on())
+            elif native_player():
+                player_local_cmd("next")
             else:
                 try:
                     js("window.eo1Poll&&eo1Poll()")

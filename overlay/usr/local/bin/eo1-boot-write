@@ -4,12 +4,13 @@
 #   eMMC:      6x_bootscript on the FAT boot partition, the others in /boot of the root partition (read-only
 #              lower of the overlay, mounted at /media/eo1root; remounted writable for a moment)
 #   eo1-boot-write <name> <source-file>        copies source to the right place (keeps <name>.bak)
+#   eo1-boot-write --backup <name>             saves <name> to <name>.bak (unless already in trial/pending)
 #   eo1-boot-write --restore <name>            puts <name>.bak back
 #   eo1-boot-write --path <name>               prints where <name> lives
 set -eu
 name="${2:-}"; src="${3:-}"
 case "$1" in
-	--restore|--path) mode="$1"; name="$2" ;;
+	--restore|--backup|--path) mode="$1"; name="$2" ;;
 	*) mode=copy; name="$1"; src="$2" ;;
 esac
 on_emmc=0; grep -q "eo1root=" /proc/cmdline && on_emmc=1
@@ -19,29 +20,45 @@ else
 	dir=/media/eo1usb; fs=fat
 fi
 [ "$mode" = "--path" ] && { echo "$dir/$name"; exit 0; }
-do_write() {   # $1 dir, $2 name, $3 src ("" = restore from .bak)
+do_write() {   # $1 dir, $2 name, $3 src ("" = restore from .bak, "__backup__" = save .bak only)
 	# every copy goes to .tmp, is flushed and renamed: a power cut never leaves a truncated 6x_bootscript or
 	# kernel (U-Boot could then boot neither Debian nor the Android fallback), and a failed copy is an error
 	if [ -z "$3" ]; then
 		[ -f "$1/$2.bak" ] || { echo "no $1/$2.bak"; return 1; }
-		cp -f "$1/$2.bak" "$1/$2.tmp" && sync && mv -f "$1/$2.tmp" "$1/$2" && sync
+		mkdir -p "$(dirname "$1/$2")" || return 1
+		cp -f "$1/$2.bak" "$1/$2.tmp" && sync && mv -f "$1/$2.tmp" "$1/$2" && sync || { rm -f "$1/$2.tmp"; return 1; }
+	elif [ "$3" = "__backup__" ]; then
+		# keep the .bak of the version that last booted: a second backup before the trial boot must not
+		# replace it with an untested file
+		if [ -f "$1/$2" ] && ! grep -qx "$2" /media/eo1usb/trial/pending 2>/dev/null; then
+			cp -f "$1/$2" "$1/$2.bak.tmp" && sync && mv -f "$1/$2.bak.tmp" "$1/$2.bak" && sync || { rm -f "$1/$2.bak.tmp"; return 1; }
+		fi
 	else
+		mkdir -p "$(dirname "$1/$2")" || return 1
 		# keep the .bak of the version that last booted: a second write before the trial boot must not
 		# replace it with the untested one
 		if [ -f "$1/$2" ] && ! grep -qx "$2" /media/eo1usb/trial/pending 2>/dev/null; then
-			cp -f "$1/$2" "$1/$2.bak.tmp" && sync && mv -f "$1/$2.bak.tmp" "$1/$2.bak" || return 1
+			cp -f "$1/$2" "$1/$2.bak.tmp" && sync && mv -f "$1/$2.bak.tmp" "$1/$2.bak" && sync || { rm -f "$1/$2.bak.tmp"; return 1; }
 		fi
-		cp -f "$3" "$1/$2.tmp" && sync && mv -f "$1/$2.tmp" "$1/$2" && sync
+		cp -f "$3" "$1/$2.tmp" && sync && mv -f "$1/$2.tmp" "$1/$2" && sync || { rm -f "$1/$2.tmp"; return 1; }
 	fi
 }
 [ "$mode" = "--restore" ] && src=""
+[ "$mode" = "--backup" ] && src="__backup__"
 if [ "$fs" = fat ]; then
 	# the FAT is read-only: eo1-stick-write makes it writable for the moment; the function is re-declared inside
 	eo1-stick-write sh -c "$(sed -n '/^do_write() {/,/^}/p' "$0"); do_write \"\$1\" \"\$2\" \"\$3\"" _ "$dir" "$name" "$src"
 else
-	mount -o remount,rw /media/eo1root
+	exec 8>/run/eo1-root.lock
+	flock -w 120 8 || { echo "eo1-boot-write: /media/eo1root is busy" >&2; exit 1; }
+	mount -o remount,rw /media/eo1root || { echo "remounting /media/eo1root rw failed" >&2; exit 1; }
 	rc=0; do_write "$dir" "$name" "$src" || rc=1
-	mount -o remount,ro /media/eo1root
-	[ "$rc" = 0 ] || { echo "writing $name failed"; exit 1; }
+	sync
+	mount -o remount,ro /media/eo1root || { echo "remounting /media/eo1root ro failed" >&2; rc=1; }
+	[ "$rc" = 0 ] || { echo "writing $name failed" >&2; exit 1; }
 fi
-echo "$name -> $dir/$name ($(stat -c %s "$dir/$name") bytes)"
+if [ "$mode" = "--backup" ]; then
+	[ -f "$dir/$name.bak" ] && echo "$name.bak -> $dir/$name.bak ($(stat -c %s "$dir/$name.bak") bytes)" || echo "$name: no existing file to back up"
+else
+	echo "$name -> $dir/$name ($(stat -c %s "$dir/$name") bytes)"
+fi

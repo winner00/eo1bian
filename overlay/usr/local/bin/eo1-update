@@ -16,6 +16,7 @@ The channel is /usr/share/eo1/update-repo (owner/name of the GitHub repository),
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,10 +53,13 @@ def channel():
 
 
 def vtuple(v):
-    out = []
-    for p in v.lstrip("v").replace("-", ".").split("."):
-        out.append(int(p) if p.isdigit() else -1)   # 1.0.0-rc < 1.0.0 is not needed; pre-releases are skipped
-    return tuple(out)
+    """Compare semantic versions properly: v1.0.0-rc1 < v1.0.0-rc2 < v1.0.0 < v1.0.1."""
+    main, _, pre = v.strip().lstrip("v").partition("-")
+    nums = tuple(int(p) if p.isdigit() else 0 for p in main.split("."))
+    if not pre:
+        return (nums, 1, ())
+    pre_parts = tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in re.findall(r"\d+|[A-Za-z]+", pre))
+    return (nums, 0, pre_parts)
 
 
 def latest():
@@ -70,11 +74,15 @@ def latest():
     return rel.get("tag_name", ""), rel.get("body", "") or "", asset
 
 
-def check():
+def _check():
     tag, notes, asset = latest()
     cur = current()
     return {"current": cur, "latest": tag, "available": bool(asset) and vtuple(tag) > vtuple(cur),
-            "notes": notes[:2000]}
+            "notes": notes[:2000]}, asset
+
+
+def check():
+    return _check()[0]
 
 
 def sha256(path):
@@ -86,61 +94,81 @@ def sha256(path):
 
 
 def apply():
-    st = check()
+    st, asset = _check()
     if not st["available"]:
         return {"ok": False, "message": "Already up to date (%s)" % st["current"]}
     if os.path.exists(STICK + "/trial/pending"):
         return {"ok": False, "message": "A trial boot is still pending; restart the EO1 first"}
-    _, _, asset = latest()
-    shutil.rmtree(WORK, ignore_errors=True)
-    os.makedirs(WORK)
-    tar = os.path.join(WORK, "u.tar")
-    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "eo1bian"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(tar, "wb") as f:
-        shutil.copyfileobj(r, f)
-    with tarfile.open(tar) as t:
-        for m in t.getmembers():                  # only the known names: nothing may land outside WORK
-            if m.isdir() and m.name.rstrip("/") == "patches":
-                continue
-            if not m.isfile() or m.name not in ("manifest.json", "manifest.sig") + ALLOWED:
-                raise RuntimeError("unexpected file in the update: " + m.name)
-        t.extractall(WORK)
-    man, sig = os.path.join(WORK, "manifest.json"), os.path.join(WORK, "manifest.sig")
-    r = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", KEY, "-rawin", "-in", man,
-                        "-sigfile", sig], capture_output=True, text=True)
-    if r.returncode:
-        raise RuntimeError("the update's signature is not valid")
-    m = json.load(open(man))
-    if m.get("version") != st["latest"]:
-        raise RuntimeError("the update's version does not match the release")
-    staged = []
-    for name, digest in m["files"].items():
-        if name not in ALLOWED:
-            raise RuntimeError("unexpected file in the manifest: " + name)
-        p = os.path.join(WORK, name)
-        if sha256(p) != digest:
-            raise RuntimeError("checksum mismatch: " + name)
-        staged.append(name)
     if not os.path.ismount(STICK):
         raise RuntimeError("the boot partition is not mounted: not updating")
-    # the rollback is armed BEFORE the first boot file is replaced: a power cut in the middle then restores
-    # every .bak at the next boot (eo1-trial) instead of leaving a mix of old and new files behind
-    with open("/run/eo1-pending", "w") as f:
-        f.write("\n".join(staged) + "\n")
-    r = subprocess.run(["eo1-stick-write", "--put", "/run/eo1-pending", STICK + "/trial/pending"],
-                       capture_output=True, text=True)
-    if r.returncode or not os.path.isfile(STICK + "/trial/pending"):
-        raise RuntimeError("could not arm the automatic rollback on the boot partition: not updating")
-    for name in staged:                           # previous versions kept as .bak by eo1-boot-write
-        r = subprocess.run(["eo1-boot-write", name, os.path.join(WORK, name)], capture_output=True, text=True)
+    need = int(asset.get("size") or 0)
+    free = shutil.disk_usage(os.path.dirname(WORK)).free
+    if need and free < need * 2 + (8 << 20):
+        raise RuntimeError("not enough free memory in /run for update (%d MB free)" % (free >> 20))
+    shutil.rmtree(WORK, ignore_errors=True)
+    os.makedirs(WORK)
+    try:
+        tar = os.path.join(WORK, "u.tar")
+        req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "eo1bian"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(tar, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with tarfile.open(tar) as t:
+            for m in t.getmembers():                  # only the known names: nothing may land outside WORK
+                if m.isdir() and m.name.rstrip("/") == "patches":
+                    continue
+                if not m.isfile() or m.name not in ("manifest.json", "manifest.sig") + ALLOWED:
+                    raise RuntimeError("unexpected file in the update: " + m.name)
+            t.extractall(WORK)
+        os.unlink(tar)                                # free tmpfs immediately once unpacked
+        man, sig = os.path.join(WORK, "manifest.json"), os.path.join(WORK, "manifest.sig")
+        r = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", KEY, "-rawin", "-in", man,
+                            "-sigfile", sig], capture_output=True, text=True)
         if r.returncode:
-            raise RuntimeError("writing %s failed: %s" % (name, r.stdout + r.stderr))
-    with open("/run/eo1-update-note", "w") as f:
-        f.write("%s -> %s\n" % (st["current"], m["version"]))
-    subprocess.run(["eo1-stick-write", "sh", "-c", "echo \"$(date) update %s -> %s staged\" >> %s/logs/trial.txt"
-                    % (st["current"], m["version"], STICK)])
-    subprocess.Popen(["sh", "-c", "sleep 3; systemctl reboot"], start_new_session=True)
-    return {"ok": True, "message": "Updating to %s: the EO1 restarts now" % m["version"]}
+            raise RuntimeError("the update's signature is not valid")
+        with open(man, encoding="utf-8") as f:
+            m = json.load(f)
+        if m.get("version") != st["latest"]:
+            raise RuntimeError("the update's version does not match the release")
+        staged = []
+        for name, digest in m["files"].items():
+            if name not in ALLOWED:
+                raise RuntimeError("unexpected file in the manifest: " + name)
+            p = os.path.join(WORK, name)
+            if sha256(p) != digest:
+                raise RuntimeError("checksum mismatch: " + name)
+            staged.append(name)
+        # 1. save .bak copies of the running files FIRST (before trial/pending exists)
+        for name in staged:
+            r = subprocess.run(["eo1-boot-write", "--backup", name], capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError("backing up %s failed: %s" % (name, r.stdout + r.stderr))
+        # 2. arm the automatic rollback BEFORE the first boot file is replaced: a power cut in the middle
+        #    then restores every .bak at the next boot (eo1-trial) instead of leaving a mix of old and new files
+        with open("/run/eo1-pending", "w") as f:
+            f.write("\n".join(staged) + "\n")
+        r = subprocess.run(["eo1-stick-write", "--put", "/run/eo1-pending", STICK + "/trial/pending"],
+                           capture_output=True, text=True)
+        if r.returncode or not os.path.isfile(STICK + "/trial/pending"):
+            raise RuntimeError("could not arm the automatic rollback on the boot partition: not updating")
+        # 3. write the new files; on any error roll back what was already replaced and disarm pending
+        written = []
+        for name in staged:
+            r = subprocess.run(["eo1-boot-write", name, os.path.join(WORK, name)], capture_output=True, text=True)
+            if r.returncode:
+                for prev in written:
+                    subprocess.run(["eo1-boot-write", "--restore", prev], capture_output=True, text=True)
+                subprocess.run(["eo1-stick-write", "rm", "-f", STICK + "/trial/pending"], capture_output=True, text=True)
+                raise RuntimeError("writing %s failed: %s" % (name, r.stdout + r.stderr))
+            written.append(name)
+        with open("/run/eo1-update-note", "w") as f:
+            f.write("%s -> %s\n" % (st["current"], m["version"]))
+        subprocess.run(["eo1-stick-write", "sh", "-c",
+                        'printf "%s update %s -> %s staged\\n" "$(date)" "$1" "$2" >> "$3/logs/trial.txt"',
+                        "_", st["current"], m["version"], STICK])
+        subprocess.Popen(["sh", "-c", "sleep 3; systemctl reboot"], start_new_session=True)
+        return {"ok": True, "message": "Updating to %s: the EO1 restarts now" % m["version"]}
+    finally:
+        shutil.rmtree(WORK, ignore_errors=True)
 
 
 if __name__ == "__main__":
