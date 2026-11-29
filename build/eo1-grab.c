@@ -293,8 +293,15 @@ int main(int argc, char **argv)
 		char path[1024];
 		snprintf(path, sizeof path, "%s-%03d.grab", argv[1], i);
 		double due = t0 + (double)i * interval;
-		while (now_ms() < due)
-			usleep(2000);
+		for (;;) {
+			double rem = due - now_ms();
+			if (rem <= 0.0)
+				break;
+			useconds_t slp = (useconds_t)(rem * 1000.0);
+			if (slp > 100000)
+				slp = 100000;
+			usleep(slp > 0 ? slp : 1000);
+		}
 		/* the card is open only for the moment of one grab: a DRM fd held across the player's handover (eo1-show
 		 * quitting, the video starting) keeps the kernel from restoring the display, and the video then finds no
 		 * mode and does not start (seen twice during switch captures). Reading needs root, not master. */

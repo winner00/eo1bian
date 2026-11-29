@@ -3,17 +3,21 @@
 # Produces /out/{zImage,uInitrd,eo1.dtb,6x_bootscript} for the FAT stick; the root filesystem is exported later.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
-KVER=$(ls /lib/modules | sort -V | tail -n 1)
+if [ -f /build/kernel/version ]; then
+	KVER=$(cat /build/kernel/version)
+else
+	KVER=$(ls /lib/modules | sort -V | tail -n 1)
+fi
 echo "kernel: $KVER"
 
 # --- files copied from Windows arrive with odd modes: fix them
 mkdir -p /var/log/journal
-for f in /etc/systemd/system/eo1-*.service /etc/systemd/system/eo1-*.timer /etc/pam.d/cage \
+for f in /etc/systemd/system/eo1-*.service /etc/systemd/system/eo1-*.timer /etc/systemd/system/media-eo1gallery.mount /etc/pam.d/cage \
 	/etc/NetworkManager/conf.d/eo1.conf /etc/ssh/sshd_config.d/eo1.conf /etc/systemd/journald.conf.d/eo1.conf /etc/modules-load.d/eo1.conf \
-	/etc/initramfs-tools/modules /etc/initramfs-tools/conf.d/resume /etc/initramfs-tools/conf.d/eo1 /etc/systemd/system/avahi-daemon.service.d/eo1.conf /etc/systemd/system/systemd-random-seed.service.d/eo1.conf /etc/systemd/system/systemd-timesyncd.service.d/eo1.conf /etc/udev/rules.d/80-eo1-wifi.rules /etc/systemd/network/10-wlan0.network /etc/systemd/system/eo1-resolv.path /etc/systemd/system/eo1-resolv.service /etc/systemd/system/NetworkManager.service.d/eo1.conf /etc/systemd/system/wpa_supplicant.service.d/eo1.conf /etc/systemd/system/wpa_supplicant@wlan0.service.d/eo1.conf /etc/systemd/system/systemd-networkd.service.d/eo1.conf /usr/share/eo1/boot.html; do
+	/etc/initramfs-tools/modules /etc/initramfs-tools/conf.d/resume /etc/initramfs-tools/conf.d/eo1 /etc/systemd/system/avahi-daemon.service.d/eo1.conf /etc/systemd/system/systemd-random-seed.service.d/eo1.conf /etc/systemd/system/systemd-timesyncd.service.d/eo1.conf /etc/udev/rules.d/80-eo1-wifi.rules /etc/systemd/network/10-wlan0.network /etc/systemd/system/eo1-resolv.path /etc/systemd/system/eo1-resolv.service /etc/systemd/system/NetworkManager.service.d/eo1.conf /etc/systemd/system/wpa_supplicant.service.d/eo1.conf /etc/systemd/system/wpa_supplicant@wlan0.service.d/eo1.conf /etc/systemd/system/systemd-networkd.service.d/eo1.conf /usr/share/eo1/*.html; do
 	[ -f "$f" ] && chmod 644 "$f"
 done
-chmod 755 /etc/initramfs-tools/hooks/eo1 /usr/local/bin/eo1-* /usr/local/lib/eo1/agent.py /usr/local/lib/eo1/save-wifi /usr/local/lib/eo1/buttons.py /etc/initramfs-tools/scripts/eo1usb
+chmod 755 /etc/initramfs-tools/hooks/eo1 /etc/initramfs-tools/scripts/eo1usb /usr/local/bin/eo1-* /usr/local/lib/eo1/*
 
 # --- user, groups, SSH key, sudo
 id eo1 >/dev/null 2>&1 || useradd -m -s /bin/bash -G video,render,input,audio,netdev eo1
@@ -30,9 +34,11 @@ ln -sf /usr/share/zoneinfo/UTC /etc/localtime && echo UTC > /etc/timezone   # eo
 printf 'tmpfs /tmp tmpfs defaults,nosuid,nodev,size=128M 0 0\n' > /etc/fstab
 rm -f /etc/resolv.conf 2>/dev/null || true   # docker bind-mounts it; the exported image gets an empty one
 systemctl set-default graphical.target
-systemctl enable eo1-config.service eo1-agent.service eo1-kiosk.service eo1-bootlog.timer eo1-trace.service eo1-buttons.service eo1-seed.timer eo1-boottime.service eo1-netwatch.service eo1-resolv.path systemd-networkd.service wpa_supplicant@wlan0.service eo1-preload.service \
+systemctl enable eo1-config.service eo1-agent.service eo1-kiosk.service eo1-player.service eo1-trial.service eo1-wifi-fast.service \
+	eo1-bootlog.timer eo1-gallery-sync.timer eo1-trace.service eo1-buttons.service eo1-seed.timer eo1-boottime.service \
+	eo1-netwatch.service eo1-resolv.path media-eo1gallery.mount systemd-networkd.service wpa_supplicant@wlan0.service eo1-preload.service \
 	NetworkManager.service ssh.service avahi-daemon.service systemd-timesyncd.service
-systemctl mask getty@tty1.service
+systemctl mask getty@tty1.service systemd-backlight@.service
 # no background apt or e2scrub on a USB stick (wear, CPU); updates are done by rebuilding the image
 systemctl mask apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer e2scrub_reap.service man-db.timer >/dev/null 2>&1 || true
 # sshd host keys are generated on the device at first boot (not baked into the image)
@@ -51,12 +57,12 @@ for f in /build/fw/vpu_fw_imx6*.bin; do
 	[ -f "$f" ] && cp "$f" /lib/firmware/vpu/ && cp "$f" /lib/firmware/
 done
 
-# --- RNG seed crediting tool for the initramfs (static, see build/eo1-seed-credit.c)
-gcc -O2 -static -o /usr/local/sbin/eo1-seed-credit /build/eo1-seed-credit.c && strip /usr/local/sbin/eo1-seed-credit
+# --- RNG seed crediting tool for the initramfs (dynamically linked; copy_exec bundles its libs, see hooks/eo1)
+gcc -O2 -o /usr/local/sbin/eo1-seed-credit /build/eo1-seed-credit.c && strip /usr/local/sbin/eo1-seed-credit
 
 # --- initramfs with the eo1usb boot script and the USB/FAT/loop modules
 chmod +x /etc/initramfs-tools/scripts/eo1usb
-update-initramfs -c -k "$KVER" 2>&1 | tail -n 3 || update-initramfs -u -k "$KVER"
+update-initramfs -u -k "$KVER" || update-initramfs -c -k "$KVER"
 
 # --- boot files for the stick
 mkdir -p /out

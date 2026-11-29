@@ -59,20 +59,29 @@ def status():
     return {"connected": connected, "ssid": ssid, "signal": signal, "ip": ip}
 
 
+def _write_secret(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def scan():
     """[{ssid, signal, security}] - a fresh scan takes ~3 s."""
     wpa("scan")
     time.sleep(3)
     _, out, _ = wpa("scan_results")
-    nets, seen = [], set()
+    nets = {}
     for line in out.splitlines()[1:]:
         p = line.split("\t")
-        if len(p) < 5 or not p[4] or p[4] in seen:
+        if len(p) < 5 or not p[4] or p[4].startswith("\\x00"):
             continue
-        seen.add(p[4])
-        nets.append({"ssid": p[4], "signal": _dbm_to_pct(p[2]), "security": "open" if "WPA" not in p[3] else "wpa"})
-    nets.sort(key=lambda n: -(n["signal"] or 0))
-    return nets
+        ssid = p[4]
+        sig = _dbm_to_pct(p[2])
+        flags = p[3]
+        sec = "wpa" if any(k in flags for k in ("WPA", "RSN", "SAE", "WEP")) else "open"
+        if ssid not in nets or (sig or 0) > (nets[ssid]["signal"] or 0):
+            nets[ssid] = {"ssid": ssid, "signal": sig, "security": sec}
+    return sorted(nets.values(), key=lambda n: -(n["signal"] or 0))
 
 
 def write_conf(ssid, psk, freq=None):
@@ -91,53 +100,48 @@ def write_conf(ssid, psk, freq=None):
         body += ["\tscan_freq=%s" % freq]
     body += ["\tscan_ssid=1", "}", ""]
     tmp = CONF + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(body))
-    os.chmod(tmp, 0o600)
+    _write_secret(tmp, "\n".join(body))
     os.replace(tmp, CONF)
 
 
 def add(ssid, psk, connect=True):
     """Save the network (profile on the boot partition + wpa config) and reconnect."""
-    if not ssid or len(ssid) > 32:
-        return False, "ssid must be 1-32 characters"
-    if psk and not 8 <= len(psk) <= 63:
-        return False, "WPA password must be 8-63 characters"
+    if not ssid or "\n" in ssid or "\r" in ssid or not 1 <= len(ssid.encode("utf-8")) <= 32:
+        return False, "ssid must be 1-32 bytes with no newlines"
+    if psk and ("\n" in psk or "\r" in psk or not 8 <= len(psk) <= 63):
+        return False, "WPA password must be 8-63 characters with no newlines"
     profile = "[connection]\nid=eo1-wifi\ntype=wifi\nautoconnect=true\n\n[wifi]\nmode=infrastructure\nssid=%s\n\n" % ssid
     if psk:
         profile += "[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n" % psk
     profile += "[ipv4]\nmethod=auto\n"
-    with open("/run/eo1-wifi.nmconnection", "w", encoding="utf-8") as f:
-        f.write(profile)
-    os.chmod("/run/eo1-wifi.nmconnection", 0o600)
     # keep what works now: a wrong password must not leave the frame off the network for good (the boot
     # partition is not editable from a PC once Debian is on the eMMC)
     old_conf = open(CONF).read() if os.path.exists(CONF) else None
-    old_profile = open(STATE_PROFILE).read() if os.path.exists(STATE_PROFILE) else None
-    rc, _, err = _sh(["eo1-stick-write", "--put", "/run/eo1-wifi.nmconnection", STATE_PROFILE], timeout=60)
-    os.unlink("/run/eo1-wifi.nmconnection")
+    write_conf(ssid, psk)
+    if connect:
+        wpa("reconfigure")
+        wpa("reassociate")
+        connected = False
+        for _ in range(30):
+            time.sleep(1)
+            st = dict(line.split("=", 1) for line in wpa("status")[1].splitlines() if "=" in line)
+            if st.get("wpa_state") == "COMPLETED" and (st.get("ssid") == ssid or ssid.encode("utf-8").hex() in st.get("ssid", "")):
+                connected = True
+                break
+        if not connected:
+            if old_conf is not None:
+                _write_secret(CONF + ".tmp", old_conf)
+                os.replace(CONF + ".tmp", CONF)
+            wpa("reconfigure")
+            return False, f"Could not connect to {ssid} within 30 s: the previous network is back"
+    _write_secret("/run/eo1-wifi.nmconnection", profile)
+    try:
+        rc, _, err = _sh(["eo1-stick-write", "--put", "/run/eo1-wifi.nmconnection", STATE_PROFILE], timeout=60)
+    finally:
+        try:
+            os.unlink("/run/eo1-wifi.nmconnection")
+        except OSError:
+            pass
     if rc != 0:
         return False, "could not save the profile: " + err.strip()[:120]
-    write_conf(ssid, psk)
-    if not connect:
-        return True, f"Network {ssid} saved"
-    wpa("reconfigure")
-    wpa("reassociate")
-    for _ in range(30):
-        time.sleep(1)
-        if "wpa_state=COMPLETED" in wpa("status")[1]:
-            return True, f"Network {ssid} saved and connected"
-    # did not connect: put the previous network back
-    if old_conf is not None:
-        with open(CONF + ".tmp", "w", encoding="utf-8") as f:
-            f.write(old_conf)
-        os.chmod(CONF + ".tmp", 0o600)
-        os.replace(CONF + ".tmp", CONF)
-    if old_profile is not None:
-        with open("/run/eo1-wifi.old", "w", encoding="utf-8") as f:
-            f.write(old_profile)
-        os.chmod("/run/eo1-wifi.old", 0o600)
-        _sh(["eo1-stick-write", "--put", "/run/eo1-wifi.old", STATE_PROFILE], timeout=60)
-        os.unlink("/run/eo1-wifi.old")
-    wpa("reconfigure")
-    return False, f"Could not connect to {ssid} within 30 s: the previous network is back"
+    return True, f"Network {ssid} saved" + (" and connected" if connect else "")

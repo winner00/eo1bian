@@ -69,7 +69,24 @@ async function go() {
   $('how').innerHTML = HOW[OS].map(s => '<li>' + s + '</li>').join('');
   $('main').textContent = c[OS];
   const rows = [['Windows (PowerShell)', c.windows], ['Mac / Linux (Terminal)', c.mac], ['Windows, by address', c.windowsIp], ['Mac / Linux, by address', c.unixIp]];
-  $('others').innerHTML = rows.map(([k, v], i) => `<div class="muted">${k}</div><div class="cmd"><code id="o${i}">${v}</code><button class="ghost" onclick="copy('o${i}', this)">Copy</button></div>`).join('');
+  const others = $('others');
+  others.textContent = '';
+  rows.forEach(([k, v], i) => {
+    const lbl = document.createElement('div');
+    lbl.className = 'muted';
+    lbl.textContent = k;
+    const row = document.createElement('div');
+    row.className = 'cmd';
+    const el = document.createElement('code');
+    el.id = 'o' + i;
+    el.textContent = v || '';
+    const btn = document.createElement('button');
+    btn.className = 'ghost';
+    btn.textContent = 'Copy';
+    btn.onclick = () => copy(el.id, btn);
+    row.append(el, btn);
+    others.append(lbl, row);
+  });
   $('steps').style.display = '';
 }
 $('code').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });

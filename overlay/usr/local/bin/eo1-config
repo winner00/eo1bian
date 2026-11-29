@@ -26,23 +26,30 @@ if [ -z "$TOKEN" ]; then
 	TOKEN=$(tr -d '\r\n' < "$STICK/state/token" 2>/dev/null)
 	if [ -z "$TOKEN" ]; then
 		TOKEN=$(tr -dc 'a-z0-9' < /dev/urandom | head -c 12)
-		printf '%s' "$TOKEN" > /run/eo1-token
+		( umask 077; printf '%s' "$TOKEN" > /run/eo1-token )
 		eo1-stick-write --put /run/eo1-token "$STICK/state/token" || true
 		rm -f /run/eo1-token
 	fi
 fi
 GPU=$(get gpu); [ -n "$GPU" ] || GPU=auto
-HOST=$(get hostname); [ -n "$HOST" ] || HOST=eo1
+HOST=$(get hostname)
+case "$HOST" in
+	""|*[!A-Za-z0-9-]*|-*) HOST=eo1 ;;
+esac
 KIOSK=$(get kiosk); [ -n "$KIOSK" ] || KIOSK=on
 TRACE=$(get trace); [ -n "$TRACE" ] || TRACE=off
+BOOTTIME=$(get boottime); [ -n "$BOOTTIME" ] || BOOTTIME=off
 NETWORK=$(get network); [ -n "$NETWORK" ] || NETWORK=wpa
 PLAYER=$(get player); [ -n "$PLAYER" ] || PLAYER=native
 IPADDR=$(get ip)
 GATEWAY=$(get gateway)
 DNS=$(get dns)
 # time zone: timezone= in eo1.txt, else the one the control page took from the phone (state/timezone), else UTC
-TZONE=$(get timezone)
+TZ_TXT=$(get timezone)
+case "$TZ_TXT" in *..*|/*) TZ_TXT="" ;; esac
+TZONE="$TZ_TXT"
 [ -n "$TZONE" ] || TZONE=$(tr -d '\r\n' < "$STICK/state/timezone" 2>/dev/null)
+case "$TZONE" in *..*|/*) TZONE="" ;; esac
 if [ -n "$TZONE" ] && [ -f "/usr/share/zoneinfo/$TZONE" ]; then
 	ln -sf "/usr/share/zoneinfo/$TZONE" /etc/localtime && echo "$TZONE" > /etc/timezone
 fi
@@ -83,8 +90,10 @@ cat > "$OUT" <<EOF
 server=$SERVER
 rotate=$ROTATE
 token=$TOKEN
-timezone=$(get timezone)
+timezone=$TZ_TXT
 gpu=$GPU
+trace=$TRACE
+boottime=$BOOTTIME
 night=$NIGHT
 night_max=$NIGHT_MAX
 compositor=$COMPOSITOR
@@ -116,7 +125,7 @@ if [ -n "$IPADDR" ]; then
 		echo "Address=$IPADDR"
 		[ -n "$GATEWAY" ] && echo "Gateway=$GATEWAY"
 		for d in $(echo "$DNS" | tr ',' ' '); do echo "DNS=$d"; done
-		echo ""; echo "[DHCPv4]"; echo "UseDNS=yes"; echo "UseHostname=no"; echo "RouteMetric=10"
+		echo ""; echo "[DHCPv4]"; echo "ClientIdentifier=mac"; echo "UseDNS=yes"; echo "UseHostname=no"; echo "RouteMetric=10"
 	} > /etc/systemd/network/10-wlan0.network
 	printf '%s
 ' "# written by eo1-resolv from eo1.txt" > /etc/resolv.conf.eo1
@@ -132,9 +141,10 @@ if [ "$(cat /etc/hostname 2>/dev/null)" != "$HOST" ]; then
 	sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t$HOST/" /etc/hosts
 fi
 
-if [ -n "$SSID" ] && [ -n "$PSK" ] && [ "$PSK" != "(saved)" ] && [ "$PSK" != "(lagret)" ]; then
+if [ -n "$SSID" ] && [ "$PSK" != "(saved)" ] && [ "$PSK" != "(lagret)" ]; then
 	umask 077
-	cat > /run/eo1-wifi.nmconnection <<EOF
+	{
+		cat <<EOF
 [connection]
 id=eo1-wifi
 type=wifi
@@ -144,10 +154,16 @@ autoconnect-priority=10
 [wifi]
 mode=infrastructure
 ssid=$SSID
+EOF
+		if [ -n "$PSK" ]; then
+			cat <<EOF
 
 [wifi-security]
 key-mgmt=wpa-psk
 psk=$PSK
+EOF
+		fi
+		cat <<EOF
 
 [ipv4]
 method=auto
@@ -155,6 +171,7 @@ method=auto
 [ipv6]
 method=auto
 EOF
+	} > /run/eo1-wifi.nmconnection
 	eo1-stick-write /usr/local/lib/eo1/save-wifi "$SRC" "$STATE"
 	rm -f /run/eo1-wifi.nmconnection
 	unset PSK

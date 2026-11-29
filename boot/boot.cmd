@@ -27,16 +27,10 @@ if itest.s "x${dtype}" == "xmmc"; then
 	setenv eo1_rootarg "eo1root=/dev/disk/by-label/eo1emmc eo1dev=/dev/disk/by-label/BOOT"
 fi
 
-# Splash: the last picture the frame showed (state/splash.bmp, 8-bit 1920x1080, written by eo1-agent) goes on
-# the panel right now, ~2 s after power-on. Harmless if missing.
-# (U-Boot on the EO1 does not initialise the LVDS panel, so this shows nothing today; kept for boards whose
-# U-Boot does. Lighting the backlight here only showed a blank panel.)
-if load ${dtype} ${disk}:1 0x18000000 /state/splash.bmp; then bmp display 0x18000000; fi
-
-# quiet: nothing is drawn over the splash (no console on the panel, no cursor); clk_ignore_unused keeps the
-# LVDS clocks that U-Boot switched on, so the U-Boot splash stays on the panel until imx-drm takes over.
-# A file /debug.txt on partition 1 puts the kernel console back on the panel, verbose.
-setenv bootargs "console=ttymxc1,115200 consoleblank=0 boot=eo1usb ${eo1_rootarg} rw rootwait quiet loglevel=3 clk_ignore_unused vt.global_cursor_default=0 usb-storage.delay_use=0 cpufreq.default_governor=performance deferred_probe_timeout=30 cma=384M fbcon=rotate:1 net.ifnames=0 video=DPI-1:d"
+# quiet: nothing is drawn over the splash (no console on the panel, no cursor); the initramfs draws the splash
+# right onto imx-drm's fb0 ~2 s after power-on. A file /debug.txt on partition 1 puts the kernel console back
+# on the panel, verbose.
+setenv bootargs "console=ttymxc1,115200 consoleblank=0 boot=eo1usb ${eo1_rootarg} rw rootwait quiet loglevel=3 vt.global_cursor_default=0 usb-storage.delay_use=0 cpufreq.default_governor=performance deferred_probe_timeout=30 cma=256M fbcon=rotate:1 net.ifnames=0 video=DPI-1:d"
 if load ${dtype} ${disk}:1 0x18000000 /debug.txt; then setenv bootargs "${bootargs} console=tty0 loglevel=7 ignore_loglevel"; fi
 # maintenance: a file /rw.txt on partition 1 boots the root filesystem writable (no RAM overlay) for one-off
 # package installs over SSH; delete it again afterwards (eo1-maint off)

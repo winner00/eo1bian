@@ -146,9 +146,9 @@
         server (reachable over https from wherever your phone is)? Up to you. Now: <b id="liveserver">ntfy.zap.pm</b></div>
       <div class="switch"><button onclick="liveServer(this, 'https://ntfy.zap.pm')">ntfy.zap.pm (default)</button>
         <button onclick="liveServer(this, 'https://ntfy.sh')">ntfy.sh</button></div>
-      <div style="display:flex;gap:8px;margin-top:8px"><input id="ntfyserver" placeholder="https://ntfy.example.com" style="flex:1" inputmode="url">
+      <div style="display:flex;gap:8px;margin-top:8px"><input class="text-in" id="ntfyserver" placeholder="https://ntfy.example.com" style="flex:1" inputmode="url">
         <button onclick="liveServer(this)">Use</button></div>
-      <input id="ntfytoken" placeholder="Access token, if your server has one (tk_...)" style="margin-top:8px;width:100%"
+      <input class="text-in" id="ntfytoken" placeholder="Access token, if your server has one (tk_...)" style="margin-top:8px;width:100%"
         autocomplete="off" autocapitalize="off" spellcheck="false">
     </details>
   </section>
@@ -186,8 +186,8 @@
       <button id="sch-on" onclick="saveSchedule(true)">On</button>
     </div>
     <div class="times" style="margin-top:10px">Off from <input type="time" id="off1" value="23:00" onchange="saveSchedule()"> to <input type="time" id="on1" value="07:00" onchange="saveSchedule()"></div>
-    <div class="times" id="win2" style="margin-top:8px;display:none">and from <input type="time" id="off2" onchange="saveSchedule()"> to <input type="time" id="on2" onchange="saveSchedule()"> <button style="min-height:36px;padding:6px 10px" onclick="$('off2').value = $('on2').value = ''; saveSchedule()">✕</button></div>
-    <button id="addwin" style="margin-top:8px;min-height:40px;padding:8px 12px;font-weight:500" onclick="$('win2').style.display = ''; this.style.display = 'none'">＋ Second time</button>
+    <div class="times" id="win2" style="margin-top:8px;display:none">and from <input type="time" id="off2" onchange="saveSchedule()"> to <input type="time" id="on2" onchange="saveSchedule()"> <button style="min-height:36px;padding:6px 10px" onclick="win2Open = false; $('off2').value = $('on2').value = ''; saveSchedule()">✕</button></div>
+    <button id="addwin" style="margin-top:8px;min-height:40px;padding:8px 12px;font-weight:500" onclick="win2Open = true; $('win2').style.display = ''; this.style.display = 'none'">＋ Second time</button>
   </section>
 
   <section class="card">
@@ -316,6 +316,7 @@ let st = {};
 
 function toast(msg, ms = 2200) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms); }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const isB64 = s => typeof s === 'string' && /^[A-Za-z0-9+/=]+$/.test(s);
 function pct(v) { return Math.round(v / 255 * 100) + ' %'; }
 let nightCap = 255;
 // above the evening/night limit the panel stays at the limit: say so right at the slider
@@ -323,19 +324,22 @@ function brLabel(v) { return +v > nightCap ? pct(nightCap) + ' · night limit' :
 async function call(c, params = {}, method = 'GET') {
   const q = new URLSearchParams({cmd: c, token: T, ...params});
   let r;
-  try { r = await fetch('/?' + q, {method}); }
+  try { r = method === 'POST' ? await fetch('/', {method: 'POST', body: q}) : await fetch('/?' + q, {method}); }
   catch (e) { throw new Error('No contact with the EO1. Is your phone on the same Wi-Fi?'); }
   const j = await r.json().catch(() => ({statustext: r.statusText}));
   if (!r.ok) throw new Error(j.statustext || r.status);
   return j;
 }
-async function cmd(c, p) { try { const j = await call(c, p); toast(j.statustext); setTimeout(refresh, 900); } catch (e) { toast(e.message); } }
+async function cmd(c, p) { try { const j = await call(c, p); toast(j.statustext); setTimeout(() => refresh(true), 900); } catch (e) { toast(e.message); } }
 function toggleScreen() { cmd(st.screenOn ? 'screenOff' : 'screenOn'); }
 function setBr(v) { cmd('setBrightness', {value: v}); }
 let liveShown = null;
 let albumsOn = [];
+let win2Open = false;
+let lastAlbumsKey = '', lastBrowseKey = '', lastUploadsKey = '', lastHiddenKey = '', lastTilesKey = '', lastStatusKey = '';
+let lastShotKey = '', lastShotAt = 0;
 async function setAlbums(list) {
-  try { const j = await call('albums', {value: list.length ? JSON.stringify(list) : 'all'}); toast(j.statustext); setTimeout(refresh, 900); }
+  try { const j = await call('albums', {value: list.length ? JSON.stringify(list) : 'all'}); toast(j.statustext); setTimeout(() => refresh(true), 900); }
   catch (e) { toast(e.message); }
   if (list.length === 1 && $('browsealbum').value !== list[0]) {  // the picture browser follows the album you chose
     $('browsealbum').value = list[0]; $('sheet').innerHTML = ''; $('sheetmsg').textContent = '';
@@ -359,8 +363,8 @@ async function browse() {
   try {
     const sh = await call('albumSheet', {album});
     if ($('browsealbum').value !== album || !browseOpen) return;   // changed meanwhile
+    if (!isB64(sh.img)) { $('sheetmsg').textContent = 'Invalid preview image'; return; }
     const url = 'data:image/jpeg;base64,' + sh.img, rows = Math.ceil(sh.items.length / sh.cols);
-    const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     $('sheet').innerHTML = sh.items.map((it, n) => {
       const x = (n % sh.cols) * 100 / Math.max(1, sh.cols - 1), y = rows > 1 ? Math.floor(n / sh.cols) * 100 / (rows - 1) : 0;
       return `<button data-id="${esc(it.id)}" title="${esc(it.title)}" aria-label="${esc(it.title || 'picture')}"
@@ -398,23 +402,30 @@ function showAlbums(st) {
   albumsOn = st.albumsOn || [];
   $('albumcard').style.display = list.length ? '' : 'none';
   $('albumnow').textContent = albumsOn.length ? 'playing ' + albumsOn.length + ' of ' + list.length : 'playing all';
-  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
-  $('albumlist').innerHTML = list.map(a => {
-    const on = !albumsOn.length || albumsOn.includes(a.key);
-    const k = esc(JSON.stringify(a.key));
-    return `<div class="line" style="display:flex;align-items:center;gap:8px">
-      <button class="${on ? 'on' : ''}" style="flex:1;text-align:left;min-height:48px" onclick='toggleAlbum(${k})'>
-        ${on ? '&#10003; ' : ''}${esc(a.name)} <span class="muted">${a.count}${a.hidden ? ', ' + a.hidden + ' hidden' : ''}</span>
-        <div class="muted" style="font-weight:400">${{github: 'from your GitHub gallery, kept on this EO1', server: 'from a server, kept on this EO1',
-          immich: 'from your Immich server, kept on this EO1',
-          phone: 'uploaded from your phone, stored on this EO1'}[a.source] || ''}</div></button>
-      <button style="min-height:48px;padding:8px 12px;font-weight:500" onclick='setAlbums([${k}])'>Only this</button></div>`;
-  }).join('');
+  const albumsKey = JSON.stringify([list, albumsOn]);
+  if (albumsKey !== lastAlbumsKey) {
+    lastAlbumsKey = albumsKey;
+    $('albumlist').innerHTML = list.map(a => {
+      const on = !albumsOn.length || albumsOn.includes(a.key);
+      const k = esc(JSON.stringify(a.key));
+      return `<div class="line" style="display:flex;align-items:center;gap:8px">
+        <button class="${on ? 'on' : ''}" style="flex:1;text-align:left;min-height:48px" onclick='toggleAlbum(${k})'>
+          ${on ? '&#10003; ' : ''}${esc(a.name)} <span class="muted">${a.count}${a.hidden ? ', ' + a.hidden + ' hidden' : ''}</span>
+          <div class="muted" style="font-weight:400">${{github: 'from your GitHub gallery, kept on this EO1', server: 'from a server, kept on this EO1',
+            immich: 'from your Immich server, kept on this EO1',
+            phone: 'uploaded from your phone, stored on this EO1'}[a.source] || ''}</div></button>
+        <button style="min-height:48px;padding:8px 12px;font-weight:500" onclick='setAlbums([${k}])'>Only this</button></div>`;
+    }).join('');
+  }
   $('albumall').style.display = albumsOn.length ? '' : 'none';
   const sel = $('browsealbum'), keep = sel.value;
-  sel.innerHTML = list.map(a => `<option value="${esc(a.key)}">${esc(a.name)} (${a.count})</option>`).join('');
-  if (keep && list.some(a => a.key === keep)) sel.value = keep;
-  else if (albumsOn.length === 1) sel.value = albumsOn[0];
+  const browseKey = JSON.stringify(list.map(a => [a.key, a.name, a.count]));
+  if (browseKey !== lastBrowseKey) {
+    lastBrowseKey = browseKey;
+    sel.innerHTML = list.map(a => `<option value="${esc(a.key)}">${esc(a.name)} (${a.count})</option>`).join('');
+    if (keep && list.some(a => a.key === keep)) sel.value = keep;
+    else if (albumsOn.length === 1 && list.some(a => a.key === albumsOn[0])) sel.value = albumsOn[0];
+  }
   if (browseOpen && !browseAuto && sel.value) { browseAuto = true; browse(); }
   markSheet();
 }
@@ -429,14 +440,14 @@ async function liveServer(btn, preset) {
   const old = btn.textContent; btn.disabled = true; btn.textContent = 'Working…';
   const p = {value: 'pair', server};
   if (token) p.ntfytoken = token;
-  try { const j = await call('liveRemote', p); toast(j.statustext); liveShown = null; $('ntfytoken').value = ''; showLive(j.liveRemote); }
+  try { const j = await call('liveRemote', p, 'POST'); toast(j.statustext); liveShown = null; $('ntfytoken').value = ''; showLive(j.liveRemote); }
   catch (e) { toast(e.message); }
   btn.disabled = false; btn.textContent = old;
 }
 async function liveRemote(v) {
   if (v === 'pair' && liveShown && !confirm('Make a new key? Phones with the old one stop working until you open the new link on them.')) return;
   if (v === 'off' && !confirm('Turn the live remote off?')) return;
-  try { const j = await call('liveRemote', {value: v}); toast(j.statustext); showLive(j.liveRemote); } catch (e) { toast(e.message); }
+  try { const j = await call('liveRemote', {value: v}, 'POST'); toast(j.statustext); showLive(j.liveRemote); } catch (e) { toast(e.message); }
 }
 async function showLive(r) {
   r = r || {paired: false};
@@ -450,7 +461,7 @@ async function showLive(r) {
       const j = r.link ? r : (await call('liveRemote', {value: 'link'})).liveRemote;
       liveShown = j.link;
       $('liveopen').href = j.link;
-      $('liveqr').src = '/?cmd=liveRemote&value=link&qr=1&token=' + T + '&k=' + encodeURIComponent(j.link.slice(-8));
+      $('liveqr').src = '/?' + new URLSearchParams({cmd: 'liveRemote', value: 'link', qr: '1', token: T, k: j.link.slice(-8)});
     } catch (e) {}
   }
   if (!r.paired) liveShown = null;
@@ -471,7 +482,7 @@ function showRemote(r) {
   if (r.authUrl) $('tslink').href = r.authUrl;
   if (r.state === 'on') {
     $('tsname').textContent = r.name || r.ip;
-    $('tsopen').href = 'http://' + (r.name || r.ip) + ':2324/#token=' + T;
+    $('tsopen').href = 'http://' + (r.name || r.ip) + ':2324/#token=' + encodeURIComponent(T);
   }
 }
 async function saveGallery(btn) {
@@ -557,7 +568,7 @@ async function loadKeys() {
   try {
     const j = await call('sshKeys');
     const ks = j.keys || [];
-    $('pairkeys').innerHTML = ks.length ? 'Connected: ' + ks.map((k, i) => `${k.name.replace(/</g, '&lt;')} <button style="min-height:32px;padding:4px 10px;font-weight:500" onclick="pairRemove(${i})">Remove</button>`).join(' · ')
+    $('pairkeys').innerHTML = ks.length ? 'Connected: ' + ks.map((k, i) => `${esc(k.name)} <button style="min-height:32px;padding:4px 10px;font-weight:500" onclick="pairRemove(${i})">Remove</button>`).join(' · ')
       + (j.sshOn ? '' : ' (SSH is off)') : 'No computer connected; SSH is off.';
   } catch (e) {}
 }
@@ -622,7 +633,7 @@ async function upload(files, input) {
     } catch (e) { toast('No contact with the EO1. Is your phone on the same Wi-Fi?'); }
   }
   if (input) { input.disabled = false; input.value = ''; }
-  refresh();
+  refresh(true);
 }
 async function hideNow() {
   const s = st.showing || {};
@@ -644,6 +655,7 @@ function render() {
     : {github: 'Source: GitHub gallery', server: 'Source: server', auto: 'Source: server (gallery when it is away)'}[st.source] || '';
   $('screenbtn').textContent = st.screenOn ? 'Screen off' : 'Screen on';
   $('screenbtn').classList.toggle('primary', !st.screenOn);
+  nightCap = st.nightCap || 255;
   if (document.activeElement !== $('br') && sliding !== $('br')) { $('br').value = st.wanted || st.brightness || 128; $('brv').textContent = brLabel($('br').value); }
   $('auto-on').classList.toggle('on', !!st.auto); $('auto-off').classList.toggle('on', !st.auto);
   $('autorange').style.display = st.auto ? 'grid' : 'none';
@@ -654,21 +666,27 @@ function render() {
     $('sch-on').classList.toggle('on', !!sch.enabled); $('sch-off').classList.toggle('on', !sch.enabled);
     if (w[0]) { $('off1').value = w[0].off; $('on1').value = w[0].on; }
     $('off2').value = w[1] ? w[1].off : ''; $('on2').value = w[1] ? w[1].on : '';
-    $('win2').style.display = w[1] ? '' : 'none'; $('addwin').style.display = w[1] ? 'none' : '';
+    const show2 = !!(w[1] || win2Open);
+    $('win2').style.display = show2 ? '' : 'none'; $('addwin').style.display = show2 ? 'none' : '';
     $('interval').value = st.interval < 0 ? 'keep' : String(st.interval || 0);
     $('shuf-on').classList.toggle('on', st.shuffle !== false); $('shuf-off').classList.toggle('on', st.shuffle === false);
   }
-  nightCap = st.nightCap || 255;
-  if (document.activeElement !== $('br')) $('brv').textContent = brLabel($('br').value);
   $('brnote').textContent = (st.auto ? 'Follows the room light (' + (st.lux ?? '–') + ' lux). ' : '') +
     (st.nightCap < 255 ? 'Evening and night: never above ' + pct(st.nightCap) + ' (night limit in eo1.txt); higher settings look the same until morning.' : '');
   const ups = st.uploads || [];
   const hiddenIds = new Set((st.hidden || []).map(h => h.id));
   $('upcount').textContent = ups.length ? ups.length + (ups.length === 1 ? ' picture' : ' pictures') : '';
-  $('uploads').innerHTML = ups.slice().reverse().map(u =>
-    hiddenIds.has('local-up-' + u.id)            // hidden from the slideshow: greyed out, tap to show it again
-      ? `<div class="thumb is-hidden" onclick="unhide('local-up-${u.id}')" title="Hidden - tap to show again"><img loading="lazy" src="/?cmd=uploadThumb&id=${u.id}&token=${T}" alt=""><span class="hidden-tag">hidden</span><button onclick="event.stopPropagation(); delUpload('${u.id}')">✕</button></div>`
-      : `<div class="thumb"><img loading="lazy" src="/?cmd=uploadThumb&id=${u.id}&token=${T}" alt=""><button onclick="delUpload('${u.id}')">✕</button></div>`).join('');
+  const uploadsKey = JSON.stringify([ups.map(u => u.id), [...hiddenIds]]);
+  if (uploadsKey !== lastUploadsKey) {
+    lastUploadsKey = uploadsKey;
+    const tokQ = encodeURIComponent(T);
+    $('uploads').innerHTML = ups.slice().reverse().map(u => {
+      const idQ = encodeURIComponent(u.id), idJs = esc(JSON.stringify(u.id)), hidJs = esc(JSON.stringify('local-up-' + u.id));
+      return hiddenIds.has('local-up-' + u.id)            // hidden from the slideshow: greyed out, tap to show it again
+        ? `<div class="thumb is-hidden" onclick='unhide(${hidJs})' title="Hidden - tap to show again"><img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt=""><span class="hidden-tag">hidden</span><button onclick='event.stopPropagation(); delUpload(${idJs})'>✕</button></div>`
+        : `<div class="thumb"><img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt=""><button onclick='delUpload(${idJs})'>✕</button></div>`;
+    }).join('');
+  }
   $('titles-on').classList.toggle('on', !!st.titles); $('titles-off').classList.toggle('on', !st.titles);
   $('fontrow').style.opacity = st.titles ? 1 : .45;
   for (const e of ['blur', 'mat', 'black']) $('edges-' + e).classList.toggle('on', (st.edges || 'blur') === e);
@@ -677,7 +695,11 @@ function render() {
   $('hidebtn').style.display = String((st.showing || {}).id || '').startsWith('local-') ? '' : 'none';
   $('hiddencard').style.display = hid.length ? '' : 'none';
   $('hiddencount').textContent = hid.length ? hid.length + ' hidden' : '';
-  $('hiddenlist').innerHTML = hid.map(h => `<label class="line"><span>${(h.title || h.id).replace(/</g, '&lt;')}</span><button style="min-height:40px;padding:8px 12px;font-weight:500" onclick="unhide('${h.id}')">Show again</button></label>`).join('');
+  const hiddenKey = JSON.stringify(hid);
+  if (hiddenKey !== lastHiddenKey) {
+    lastHiddenKey = hiddenKey;
+    $('hiddenlist').innerHTML = hid.map(h => `<label class="line"><span>${esc(h.title || h.id)}</span><button style="min-height:40px;padding:8px 12px;font-weight:500" onclick='unhide(${esc(JSON.stringify(h.id))})'>Show again</button></label>`).join('');
+  }
   $('ver').textContent = st.version || '';
   showRemote(st.remote);
   showAlbums(st);
@@ -698,25 +720,47 @@ function render() {
   $('instbtn').textContent = !inst ? 'Install' : inst.error ? 'Try again' : inst.done ? 'Installed: remove the USB stick, then restart the EO1'
     : 'Installing… ' + inst.step + '/' + inst.total + ' ' + inst.text;
   const up = st.uptime || 0;
-  $('tiles').innerHTML = [
+  const tilesData = [
     [up >= 86400 ? Math.floor(up / 86400) + 'd ' + Math.floor(up % 86400 / 3600) + 'h' : Math.floor(up / 3600) + 'h ' + Math.floor(up % 3600 / 60) + 'm', 'Uptime'],
     [st.screenOn ? pct(st.brightness || 0) : 'Off', 'Light'],
     [st.lux != null ? Math.round(st.lux) + ' lx' : '–', 'Room'],
     [st.temp != null ? Math.round(st.temp) + ' °C' : '–', 'Temp'],
-  ].map(([v, k]) => `<div class="tile"><b>${v}</b><span>${k}</span></div>`).join('');
+  ];
+  const tilesKey = JSON.stringify(tilesData);
+  if (tilesKey !== lastTilesKey) {
+    lastTilesKey = tilesKey;
+    $('tiles').innerHTML = tilesData.map(([v, k]) => `<div class="tile"><b>${esc(v)}</b><span>${esc(k)}</span></div>`).join('');
+  }
   const w = st.wifi || {};
-  $('status').innerHTML = [
-    ['Wi-Fi', w.connected ? esc(w.ssid || '') + (w.signal != null ? ' · ' + w.signal + ' %' : '') : 'not connected'],
+  const statusRows = [
+    ['Wi-Fi', w.connected ? esc(w.ssid || '') + (w.signal != null ? ' · ' + esc(w.signal) + ' %' : '') : 'not connected'],
     ['Gallery', (st.galleryItems || 0) + ' from ' + esc((im.url && im.albums ? 'Immich' : '') || st.githubRepo || (st.serverSet ? 'the server' : 'the gallery on this EO1')) + (ups.length ? ' + ' + ups.length + ' from your phone' : '')],
-    ['Clock', new Date(st.time || Date.now()).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + (st.ntp ? '' : ' (not synced)')],
-    ['Storage', st.storage ? st.storage.freeMB + ' MB free of ' + st.storage.totalMB + ' MB' +
+    ['Clock', esc(new Date(st.time || Date.now()).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})) + (st.ntp ? '' : ' (not synced)')],
+    ['Storage', st.storage ? esc(st.storage.freeMB) + ' MB free of ' + esc(st.storage.totalMB) + ' MB' +
       (st.storage.freeMB < 60 ? ' – almost full: a bigger gallery will not fit' : '') : ''],
-    ['Version', st.version || ''],
-  ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+    ['Version', esc(st.version || '')],
+  ];
+  const statusKey = JSON.stringify(statusRows);
+  if (statusKey !== lastStatusKey) {
+    lastStatusKey = statusKey;
+    $('status').innerHTML = statusRows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  }
 }
-async function refresh() {
-  try { st = (await call('status')); render(); } catch (e) { $('title').textContent = /token/i.test(e.message) ? 'This link has no access code. Hold the button on the EO1 for 4 seconds and scan the QR code it shows.' : 'Cannot reach EO1'; }
-  $('shot').src = '/?' + new URLSearchParams({cmd: 'screenshot', w: 270, q: 70, token: T, t: Date.now()});
+async function refresh(forceShot) {
+  try {
+    st = (await call('status'));
+    render();
+    const s = st.showing || {};
+    const shotKey = JSON.stringify([s.id, st.screenOn, s.showing]);
+    const now = Date.now();
+    if (forceShot || shotKey !== lastShotKey || (s.type === 'video' && now - lastShotAt > 60000)) {
+      lastShotKey = shotKey;
+      lastShotAt = now;
+      $('shot').src = '/?' + new URLSearchParams({cmd: 'screenshot', w: 270, q: 70, token: T, t: now});
+    }
+  } catch (e) {
+    $('title').textContent = /token/i.test(e.message) ? 'This link has no access code. Hold the button on the EO1 for 4 seconds and scan the QR code it shows.' : 'Cannot reach EO1';
+  }
 }
 // full screen: what the frame shows right now, in a size for the phone's screen, refreshed while open
 let bigTimer = null;
@@ -725,11 +769,12 @@ function bigUrl() {
   return '/?' + new URLSearchParams({cmd: 'screenshot', w, q: 85, token: T, t: Date.now()});
 }
 function openBig() {
+  clearInterval(bigTimer);
   $('bigimg').src = bigUrl();
   $('big').classList.add('open');
   bigTimer = setInterval(() => { const i = new Image(); i.onload = () => { $('bigimg').src = i.src; }; i.src = bigUrl(); }, 4000);
 }
-function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); }
+function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); bigTimer = null; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeBig(); });
 function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
 // the phone knows the time even without internet: the frame takes it if it has none

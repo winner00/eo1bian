@@ -131,8 +131,11 @@ eo1_splash()
 	if zcat "$f" > /dev/fb0 2>/dev/null; then
 		eo1_log "splash drawn on fb0 at $(cut -d' ' -f1 /proc/uptime)s"
 		# the same picture, upright 32-bit, for the patched cage (its background until the browser paints)
-		# (in the background: the 8 MB unpack cost 0.7 s on the critical path; cage comes ~12 s later)
-		[ -f /eo1usb/state/splash.rgba.gz ] && ( zcat /eo1usb/state/splash.rgba.gz > /run/splash.rgba.tmp 2>/dev/null && mv -f /run/splash.rgba.tmp /run/splash.rgba ) &
+		# (in the background: the 8 MB unpack cost 0.7 s on the critical path; waited on before moving /eo1usb)
+		if [ -f /eo1usb/state/splash.rgba.gz ]; then
+			( zcat /eo1usb/state/splash.rgba.gz > /run/splash.rgba.tmp 2>/dev/null && mv -f /run/splash.rgba.tmp /run/splash.rgba ) &
+			splash_pid=$!
+		fi
 		# the panel's backlight is off after a cold boot until someone switches it on: do it now, with the picture
 		for b in /sys/class/backlight/*; do
 			[ -d "$b" ] || continue
@@ -145,6 +148,23 @@ eo1_splash()
 	return 0
 }
 
+eo1_wait_splash()
+{
+	if [ -n "${splash_pid:-}" ]; then
+		wait "$splash_pid" 2>/dev/null || true
+		splash_pid=""
+	fi
+}
+
+eo1_mount_lower()
+{
+	if [ -n "$rootdev" ]; then
+		mount -t ext4 -o ro,noload "$rootdev" /eo1lower
+	else
+		mount -t ext4 -o loop,ro,noload "/eo1usb$img" /eo1lower
+	fi
+}
+
 mountroot()
 {
 	dev=""
@@ -152,6 +172,7 @@ mountroot()
 	rootdev=""
 	wait=120
 	mode=ro
+	splash_pid=""
 	for x in $(cat /proc/cmdline); do
 		case $x in
 			eo1dev=*) dev="${x#eo1dev=}" ;;
@@ -226,9 +247,10 @@ mountroot()
 
 	if [ "$mode" = "ro" ]; then
 		mkdir -p /eo1lower /eo1rw
+		eo1_wait_splash
 		eo1_replay_journal "$lower"
 		# noload: no journal replay (it would need to write; done just above when needed); never written here
-		if { [ -n "$rootdev" ] && mount -t ext4 -o ro,noload "$rootdev" /eo1lower || mount -t ext4 -o loop,ro,noload "/eo1usb$img" /eo1lower; } &&
+		if eo1_mount_lower &&
 			mount -t tmpfs -o mode=0755,size=256M eo1rw /eo1rw &&
 			mkdir -p /eo1rw/upper /eo1rw/work &&
 			chmod 755 /eo1rw/upper &&
@@ -250,10 +272,13 @@ mountroot()
 		else
 			mount -t ext4 -o loop,rw,noatime "/eo1usb$img" "${rootmnt}" || panic "eo1usb: cannot mount $img"
 		fi
+		eo1_inject_ssh "${rootmnt}"
+		eo1_vpu_firmware "${rootmnt}"
 		eo1_log "root = $lower (read-write)"
 	fi
 	echo "$mode" > /run/eo1-mode
 
+	eo1_wait_splash
 	mkdir -p "${rootmnt}/media/eo1usb"
 	mount -o move /eo1usb "${rootmnt}/media/eo1usb" || mount --move /eo1usb "${rootmnt}/media/eo1usb"
 	if [ "$mode" = "ro" ]; then

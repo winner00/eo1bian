@@ -125,11 +125,20 @@ def caption(im, title, font_path=FONT):
     room = w - 2 * x
     big, small = max(24, w // 27), max(18, w // 48)     # 40 px down to 22 px on the 1080 px wide panel view
     try:
+        font = ImageFont.truetype(font_path, big)
         size = big
-        font = ImageFont.truetype(font_path, size)
-        while size > small and font.getlength(text) > room:
-            size -= 1
-            font = ImageFont.truetype(font_path, size)
+        if font.getlength(text) > room:
+            lo, hi = small, big
+            best_size, best_font = small, ImageFont.truetype(font_path, small)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = ImageFont.truetype(font_path, mid)
+                if cand.getlength(text) <= room:
+                    best_size, best_font = mid, cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            size, font = best_size, best_font
     except OSError:
         return im
     while font.getlength(text) > room and len(text) > 4:
@@ -137,29 +146,34 @@ def caption(im, title, font_path=FONT):
     from PIL import ImageFilter, ImageStat
     y = h - h // 22
     band = h // 6
+    y0 = h - band
     # how bright the picture is behind the text decides how strong the gradient gets: discreet on dark pictures,
     # firm enough on white ones that white text still reads
     tw = int(font.getlength(text))
     x = (w - tw) // 2                                # centred, like a plaque under a painting
     lum = ImageStat.Stat(im.crop((x, y - size - 10, min(w, x + tw + 10), min(h, y + 12))).convert("L")).mean[0]
     peak = int(120 + 110 * max(0.0, (lum - 90) / 165))          # 120 (dark) .. 230 (white) of 255
-    im = im.convert("RGBA")
+    # composite only the bottom band (h // 6) in RGBA instead of converting the entire 1080x1920 image
+    strip = im.crop((0, y0, w, h)).convert("RGBA")
     shade = Image.new("L", (1, 256))
     for yy in range(256):                              # 0 at the top of the band, peak at the bottom
         shade.putpixel((0, yy), int(peak * (yy / 255) ** 1.4))
     grad = Image.new("RGBA", (w, band), (0, 0, 0, 0))
     grad.putalpha(shade.resize((w, band)))
-    im.alpha_composite(grad, (0, h - band))
+    strip.alpha_composite(grad, (0, 0))
     # a soft glow behind the letters (blurred dark copy), like a TV's screensaver captions
     pad = 3 * max(3, size // 7)                     # blur only the strip around the text (fast on the A9)
-    gx, gy = max(0, x - pad), max(0, y - size - pad)
-    glow = Image.new("RGBA", (min(w, x + tw + pad) - gx, min(h, y + pad) - gy), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).text((x - gx, y - gy), text, font=font, fill=(0, 0, 0, 200), anchor="ls")
+    sy = y - y0
+    gx, gy = max(0, x - pad), max(0, sy - size - pad)
+    glow = Image.new("RGBA", (min(w, x + tw + pad) - gx, min(band, sy + pad) - gy), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).text((x - gx, sy - gy), text, font=font, fill=(0, 0, 0, 200), anchor="ls")
     glow = glow.filter(ImageFilter.GaussianBlur(max(3, size // 7)))
-    im.alpha_composite(glow, (gx, gy))
-    im.alpha_composite(glow, (gx, gy))
-    ImageDraw.Draw(im).text((x, y), text, font=font, fill=(255, 255, 255, 240), anchor="ls")
-    return im.convert("RGB")
+    strip.alpha_composite(glow, (gx, gy))
+    strip.alpha_composite(glow, (gx, gy))
+    ImageDraw.Draw(strip).text((x, sy), text, font=font, fill=(255, 255, 255, 240), anchor="ls")
+    out = im.copy()
+    out.paste(strip.convert("RGB"), (0, y0))
+    return out
 
 
 def gallery_dir():
@@ -758,10 +772,18 @@ class Player:
                         os.unlink(full)
                     except OSError:
                         pass
-            data = self.get(self.base + url, timeout=120)
-            with open(path + ".part", "wb") as f:
-                f.write(data)
-            os.replace(path + ".part", path)
+            import shutil
+            tmp = path + ".part"
+            try:
+                with urllib.request.urlopen(self.base + url, timeout=120) as r, open(tmp, "wb") as f:
+                    shutil.copyfileobj(r, f, 65536)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
             return path
 
     def apply(self, st):

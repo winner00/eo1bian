@@ -39,11 +39,29 @@ def insert_props(src, pattern, props, start=0):
 
 def set_status(src, a, b, status):
     body = src[a:b]
-    if re.search(r'\n\s*status = "[^"]*";', body):
-        body = re.sub(r'(\n\s*)status = "[^"]*";', r'\1status = "%s";' % status, body, count=1)
-    else:
-        brace = body.index("{")
-        body = body[:brace + 1] + f'\n\t\tstatus = "{status}";' + body[brace + 1:]
+    brace = body.index("{")
+    depth = 0
+    top_spans = []
+    start = brace + 1
+    for i in range(brace + 1, len(body)):
+        ch = body[i]
+        if ch == "{":
+            if depth == 0:
+                top_spans.append((start, i))
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                start = i + 1
+    if depth == 0:
+        top_spans.append((start, len(body)))
+    for sa, sb in top_spans:
+        m = re.search(r'(\n\s*)status = "[^"]*";', body[sa:sb])
+        if m:
+            rep = '%sstatus = "%s";' % (m.group(1), status)
+            body = body[:sa + m.start()] + rep + body[sa + m.end():]
+            return src[:a] + body + src[b:]
+    body = body[:brace + 1] + f'\n\t\tstatus = "{status}";' + body[brace + 1:]
     return src[:a] + body + src[b:]
 
 
@@ -167,8 +185,8 @@ def main(inp, out):
     # with U-Boot: keeping Linux away from it is also a safety measure (never write that flash).
     import os
     phantoms = [r"pcie@1ffc000", r"spi@2008000", r"ssi@2028000", r"asrc@2034000", r"can@2090000", r"usb@2184200",
-                r"ethernet@2188000", r"audmux@21d8000", r"sata@2200000", r"capture-subsystem", r"gpio-keys", r"sound",
-                r"touchscreen@4", r"touchscreen@38"]
+                r"ethernet@2188000", r"mmc@2198000", r"audmux@21d8000", r"sata@2200000", r"capture-subsystem",
+                r"gpio-keys", r"sound", r"touchscreen@4", r"touchscreen@38"]
     # the display pipeline's unused components (HDMI, parallel display): cage hung at start when they were
     # disabled (2 Nov 2026, cause not yet understood), so they stay unless EO1_DTS_NO_HDMI=1
     if os.environ.get("EO1_DTS_NO_HDMI") == "1":

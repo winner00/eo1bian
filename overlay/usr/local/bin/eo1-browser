@@ -20,7 +20,7 @@ exec chromium \
 	--ozone-platform=wayland --enable-features=UseOzonePlatform \
 	--autoplay-policy=no-user-gesture-required --disable-features=Translate,TranslateUI,MediaRouter --lang=nb --accept-lang=nb-NO,nb,no,en \
 	--check-for-update-interval=31536000 --disable-component-update \
-	--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --remote-allow-origins=* \
+	--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
 	--disk-cache-size=67108864 \
 	$EXTRA \
 	file:///usr/share/eo1/boot.html

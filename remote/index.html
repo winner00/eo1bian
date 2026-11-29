@@ -367,7 +367,12 @@ async function unseal(dir, text) {
     return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name: 'AES-CTR', counter: iv, length: 128}, k.enc, ct)));
   } catch (e) { return null; }
 }
-let liveWait = 0;                          // a command sent: a spinner, a message and locked buttons until the EO1 answers
+let liveWait = 0, liveBusyTimer = null;    // a command sent: a spinner, a message and locked buttons until the EO1 answers
+let sliding = null;                        // range slider under a finger (iOS does not focus range inputs on touch)
+document.addEventListener('pointerdown', e => { if (e.target.matches('input[type=range]')) sliding = e.target; }, true);
+document.addEventListener('pointerup', () => { setTimeout(() => { sliding = null; }, 500); }, true);
+document.addEventListener('pointercancel', () => { setTimeout(() => { sliding = null; }, 500); }, true);
+const isB64 = s => typeof s === 'string' && /^[A-Za-z0-9+/=]+$/.test(s);
 const BUSY = {next: 'Loading the next picture...', prev: 'Loading the previous picture...', albums: 'Changing albums...',
               auto: 'Changing the brightness mode...', interval: 'Changing the time per picture...',
               shuffle: 'Changing the order...', titles: 'Changing the titles...', edges: 'Changing what goes around pictures...',
@@ -375,16 +380,19 @@ const BUSY = {next: 'Loading the next picture...', prev: 'Loading the previous p
               screenOn: 'Turning the screen on...', screenOff: 'Turning the screen off...'};
 let liveWaitFor = null;                    // what has to change before the spinner goes: another picture, or the screen state
 function liveBusy(text, cmd) {
+  clearTimeout(liveBusyTimer);
+  liveBusyTimer = null;
   if (text) {
     liveWait = Date.now(); liveWaitFor = {c: cmd, id: liveSt.id};
     $('liveBusy').textContent = text; $('liveCard').classList.add('changing');
   } else {
     const shownFor = Date.now() - liveWait;   // always visible for at least half a second, so a press is seen
     const done = () => {
+      liveBusyTimer = null;
       liveWait = 0; liveWaitFor = null; $('liveCard').classList.remove('changing');
       document.querySelectorAll('#liveSheet button.pick').forEach(x => x.classList.remove('pick'));
     };
-    if (liveWait && shownFor < 500) setTimeout(done, 500 - shownFor); else done();
+    if (liveWait && shownFor < 500) liveBusyTimer = setTimeout(done, 500 - shownFor); else done();
   }
 }
 function liveAnswered(st, pic) {
@@ -438,8 +446,9 @@ function liveShow(st) {
   $('liveDot').classList.add('on'); $('liveState').textContent = 'live';
   $('liveTitle').textContent = st.title || (st.type ? st.type[0].toUpperCase() + st.type.slice(1) : 'Picture');
   $('liveSub').textContent = (st.screenOn === false ? 'Screen off' : 'Screen on') + (st.auto ? ' - automatic brightness' : '');
-  if (st.thumb) thumbPut(st.id, st.thumb);
-  const pic = st.thumb || thumbGet(st.id);
+  if (st.thumb && isB64(st.thumb)) thumbPut(st.id, st.thumb);
+  const rawPic = (st.thumb && isB64(st.thumb)) ? st.thumb : thumbGet(st.id);
+  const pic = isB64(rawPic) ? rawPic : null;
   if (pic) { $('liveImg').src = 'data:image/jpeg;base64,' + pic; $('liveImg').style.display = ''; $('livePh').style.display = 'none'; }
   $('liveCard').classList.toggle('picwait', !pic && st.screenOn !== false && !!st.id);
   liveSheetMark(st);
@@ -457,14 +466,14 @@ function liveShow(st) {
   for (const e of ['blur', 'mat', 'black']) $('liveEdge-' + e).classList.toggle('on', (st.edges || 'blur') === e);
   document.querySelectorAll('#liveSheet button').forEach(b => b.classList.toggle('on', b.dataset.id === st.id));
   $('liveAutoOn').classList.toggle('on', !!st.auto); $('liveAutoOff').classList.toggle('on', !st.auto);
-  if (document.activeElement !== $('liveBr') && st.brightness) {
+  if (document.activeElement !== $('liveBr') && sliding !== $('liveBr') && st.brightness) {
     $('liveBr').value = Math.round(st.brightness * 100 / 255);
     $('liveBrv').textContent = (st.auto ? 'automatic, now ' : '') + $('liveBr').value + ' %';
   }
 }
 // the picture browser stays as you left it: open next time if you had it open (it costs ntfy messages and data,
 // so it never opens by itself for someone who does not use it)
-let browseOpen = false, browseAuto = false;
+let browseOpen = false, browseAuto = false, lastLiveAlbumsKey = '', lastLiveBrowseKey = '';
 try { browseOpen = localStorage.getItem('eo1browse') === '1'; } catch (e) {}
 function liveBrowseToggle() {
   browseOpen = !browseOpen;
@@ -482,6 +491,7 @@ function liveBrowse() {
 }
 function liveSheet(sh) {
   // one picture with all the small ones; each button shows its part of it
+  if (!isB64(sh.img)) return;
   $('liveSheetMsg').textContent = sh.items.length + ' pictures in ' + sh.album + '. Tap one to show it.';
   const url = 'data:image/jpeg;base64,' + sh.img, rows = Math.ceil(sh.items.length / sh.cols);
   $('liveSheet').innerHTML = sh.items.map((it, n) => {
@@ -515,18 +525,26 @@ function liveAlbumPick(key) {
   if (browseOpen) liveBrowse();                                   // open: show that album's pictures at once
 }
 function liveAlbums(st) {
-  const sel = $('liveBrowseAlbum'), keep = sel.value;
-  sel.innerHTML = (st.albums || []).map(a => `<option value="${esc(a.key)}">${esc(a.name)} (${a.count})</option>`).join('');
-  if (keep) sel.value = keep;
-  else if ((st.albumsOn || []).length === 1) sel.value = st.albumsOn[0];    // first look: the album that plays
-  if (browseOpen && !browseAuto && sel.value) { browseAuto = true; liveBrowse(); }   // open last time: open again
   const list = st.albums || [], on = st.albumsOn || [];
-  $('liveAlbumsBox').style.display = list.length > 1 ? 'grid' : 'none';
+  const sel = $('liveBrowseAlbum'), keep = sel.value;
+  const browseKey = JSON.stringify(list.map(a => [a.key, a.name, a.count]));
+  if (browseKey !== lastLiveBrowseKey) {
+    lastLiveBrowseKey = browseKey;
+    sel.innerHTML = list.map(a => `<option value="${esc(a.key)}">${esc(a.name)} (${a.count})</option>`).join('');
+    if (keep && list.some(a => a.key === keep)) sel.value = keep;
+    else if (on.length === 1 && list.some(a => a.key === on[0])) sel.value = on[0];
+  }
+  if (browseOpen && !browseAuto && sel.value) { browseAuto = true; liveBrowse(); }   // open last time: open again
+  $('liveAlbumsBox').style.display = list.length ? 'grid' : 'none';
   $('liveAlbumsNow').textContent = on.length ? on.length + ' of ' + list.length + ' playing' : 'all playing';
-  const src = {github: 'GitHub', server: 'server', phone: 'phone'};
-  $('liveAlbums').innerHTML = `<button class="${on.length ? '' : 'on'}" onclick="liveSend({c: 'albums', v: []})">All</button>` +
-    list.map(a => `<button class="${on.includes(a.key) ? 'on' : ''}" onclick='liveAlbumPick(${esc(JSON.stringify(a.key))})'>` +
-      `${esc(a.name)} <span class="muted">${a.count}${src[a.source] ? ' &middot; ' + src[a.source] : ''}</span></button>`).join('');
+  const albumsKey = JSON.stringify([list, on]);
+  if (albumsKey !== lastLiveAlbumsKey) {
+    lastLiveAlbumsKey = albumsKey;
+    const src = {github: 'GitHub', server: 'server', immich: 'Immich', phone: 'phone'};
+    $('liveAlbums').innerHTML = `<button class="${on.length ? '' : 'on'}" onclick="liveSend({c: 'albums', v: []})">All</button>` +
+      list.map(a => `<button class="${on.includes(a.key) ? 'on' : ''}" onclick='liveAlbumPick(${esc(JSON.stringify(a.key))})'>` +
+        `${esc(a.name)} <span class="muted">${a.count}${src[a.source] ? ' &middot; ' + src[a.source] : ''}</span></button>`).join('');
+  }
 }
 function liveConnect() {
   if (!live) return;
@@ -539,7 +557,15 @@ function liveConnect() {
     try {
       const m = JSON.parse(ev.data);
       if (m.attachment && !(m.attachment.size <= 2000000)) return;   // the EO1 never sends that much
-      const text = m.attachment ? await (await fetch(m.attachment.url)).text() : m.message;
+      let text;
+      if (m.attachment) {
+        const u = new URL(m.attachment.url, live.s);
+        if (u.origin !== new URL(live.s).origin) return;           // never fetch attachments from another host
+        if (live.a) u.searchParams.set('auth', tb64(utf8('Bearer ' + live.a)));
+        text = await (await fetch(u.toString())).text();
+      } else {
+        text = m.message;
+      }
       const st = await unseal('s', text);
       if (st && st.kind === 'sheet') liveSheet(st); else liveShow(st);
     } catch (e) {}
@@ -569,7 +595,9 @@ function liveForget() {
   history.replaceState(null, '', location.pathname);
 })();
 
-async function load() {
+async function load(keepPending) {
+  const savedPending = keepPending ? {...pending} : null;
+  const savedGallery = keepPending && galleryChanged ? JSON.parse(JSON.stringify(gallery)) : null;
   const info = await gh(`/repos/${cfg.repo}`);
   branch = info.default_branch || 'main';
   const c = await getFile('control.json', branch);
@@ -580,7 +608,9 @@ async function load() {
   tree = t.tree.filter(e => e.type === 'blob' && /^(images|videos)\//.test(e.path));
   const m = await getFile('manifest.json', 'eo1').catch(() => ({text: null}));
   manifest = m.text ? JSON.parse(m.text) : {items: []};
-  pending = {}; galleryChanged = false;
+  pending = savedPending || {};
+  galleryChanged = !!savedGallery;
+  if (savedGallery) gallery = savedGallery;
   $('login').style.display = 'none'; $('app').style.display = 'grid';
   $('repoName').textContent = cfg.repo;
   render(); buildStatus();
@@ -598,8 +628,10 @@ function render() {
   const on = (id, yes) => $(id).classList.toggle('on', !!yes);
   on('screen-on', val('screen') === 'on'); on('screen-off', val('screen') === 'off');
   const b = val('brightness', null);
-  if (document.activeElement !== $('br')) $('br').value = b || 50;
-  $('brv').textContent = b ? b + ' %' : 'not set';
+  if (document.activeElement !== $('br') && sliding !== $('br')) {
+    $('br').value = b || 50;
+    $('brv').textContent = b ? b + ' %' : 'not set';
+  }
   on('auto-on', val('auto_brightness') === true); on('auto-off', val('auto_brightness') === false);
   const s = val('schedule', null);
   on('sch-on', s && s.enabled !== false); on('sch-off', s && s.enabled === false);
@@ -678,8 +710,8 @@ async function send() {
     toast('Sent. The EO1 follows within about 2-3 minutes.');
     setTimeout(buildStatus, 4000);
   } catch (e) {
-    toast(e.message + (/sha|match/i.test(e.message) ? ' - reloading' : ''));
-    if (/sha|match/i.test(e.message)) load().catch(() => {});
+    toast(e.message + (/sha|match/i.test(e.message) ? ' - refreshed, tap Send again' : ''));
+    if (/sha|match/i.test(e.message)) await load(true).catch(() => {});
   }
   $('sendbtn').disabled = false; render();
 }
@@ -696,7 +728,7 @@ function shrink(file) {
       URL.revokeObjectURL(img.src);
       ok(c.toDataURL('image/jpeg', 0.9).split(',')[1]);
     };
-    img.onerror = () => bad(new Error('not a picture this browser can read'));
+    img.onerror = () => { URL.revokeObjectURL(img.src); bad(new Error('not a picture this browser can read')); };
     img.src = URL.createObjectURL(file);
   });
 }
@@ -707,8 +739,9 @@ async function upload(files) {
     $('upmsg').textContent = `Uploading ${i + 1} of ${list.length}...`;
     try {
       const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-      const name = f.name.replace(/\.[^.]+$/, '').replace(/[^\w .-]+/g, '_').slice(0, 60) || 'picture';
-      const path = `images/Phone/${stamp}-${name}.jpg`;
+      const uniq = String(i + 1).padStart(2, '0') + '-' + Math.random().toString(36).slice(2, 6);
+      const name = f.name.replace(/\.[^.]+$/, '').replace(/[^\w .-]+/g, '_').slice(0, 50) || 'picture';
+      const path = `images/Phone/${stamp}-${uniq}-${name}.jpg`;
       const r = await putFile(path, await shrink(f), null, 'EO1 Remote: add ' + name);
       tree.unshift({path, sha: r.content.sha, type: 'blob'});
     } catch (e) { toast(f.name + ': ' + e.message); }

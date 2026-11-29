@@ -10,6 +10,13 @@ LOG=/media/eo1usb/logs/netwatch.txt
 st() { wpa_cli -i wlan0 status 2>/dev/null; }
 connected() { st | grep -q '^wpa_state=COMPLETED'; }
 
+drop_scan_freq() {
+	(
+		umask 077
+		grep -v 'scan_freq=' "$CONF" > "$CONF.tmp" && chmod 600 "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF"
+	)
+}
+
 i=0
 until st | grep -q '^wpa_state='; do
 	i=$((i + 1)); [ $i -gt 120 ] && exit 0
@@ -19,7 +26,7 @@ i=0
 until connected; do
 	i=$((i + 1))
 	if [ $i -eq 32 ] && grep -q 'scan_freq=' "$CONF"; then
-		sed -i '/scan_freq=/d' "$CONF"; chmod 600 "$CONF"
+		drop_scan_freq
 		wpa_cli -i wlan0 reconfigure >/dev/null
 		eo1-stick-write sh -c "echo \"\$(date) Wi-Fi not found on the last channel in 8 s: scanning all channels\" >> $LOG"
 	fi
@@ -32,13 +39,14 @@ SSID=$(st | sed -n 's/^ssid=//p')
 # another channel (reboot, auto channel) would never be found again until a power cycle. The file loses the
 # line (for a later reconfigure), the running network gets every 2.4 GHz channel (no reconnect needed).
 if grep -q 'scan_freq=' "$CONF"; then
-	sed -i '/scan_freq=/d' "$CONF"; chmod 600 "$CONF"
+	drop_scan_freq
 	wpa_cli -i wlan0 set_network 0 scan_freq "2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472" >/dev/null
 fi
 [ -n "$FREQ" ] || exit 0
 if [ "$(sed -n 's/^freq=//p' "$SAVED" 2>/dev/null)" != "$FREQ" ] || [ "$(sed -n 's/^ssid=//p' "$SAVED" 2>/dev/null)" != "$SSID" ]; then
 	umask 077
 	printf 'ssid=%s\nfreq=%s\n' "$SSID" "$FREQ" > /run/eo1-wifi-freq
-	eo1-stick-write --put /run/eo1-wifi-freq "$SAVED"
+	eo1-stick-write --put /run/eo1-wifi-freq "$SAVED" || true
+	rm -f /run/eo1-wifi-freq
 fi
 exit 0

@@ -44,24 +44,31 @@ def check(code, use=False):
         return ok
 
 
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
+
+
 def addresses(ip):
-    host = socket.gethostname() or "eo1"
-    return host, host + ".local", ip
+    raw = (socket.gethostname() or "eo1").split(".")[0]
+    host = raw if HOST_RE.fullmatch(raw) else "eo1"
+    safe_ip = ip if isinstance(ip, str) and IP_RE.fullmatch(ip) else (host + ".local")
+    return host, host + ".local", safe_ip
 
 
 def commands(code, ip):
     """What the computer types: the short form via port 80 and the name, and the same with the address."""
-    _, local, _ = addresses(ip)
+    _, local, safe_ip = addresses(ip)
     return {"windows": "irm %s/%s|iex" % (local, code), "mac": "curl -s %s/%s|sh" % (local, code),
             "linux": "curl -s %s/%s|sh" % (local, code),
-            "windowsIp": "irm %s/%s|iex" % (ip, code), "unixIp": "curl -s %s/%s|sh" % (ip, code)}
+            "windowsIp": "irm %s/%s|iex" % (safe_ip, code), "unixIp": "curl -s %s/%s|sh" % (safe_ip, code)}
 
 
 def host_key():
     """The EO1's SSH host key ("ssh-ed25519 AAAA..."), so the computer trusts it without the yes/no question
     (the one-time code already proved it is this EO1)."""
     try:
-        return " ".join(open("/etc/ssh/ssh_host_ed25519_key.pub").read().split()[:2])
+        hk = " ".join(open("/etc/ssh/ssh_host_ed25519_key.pub").read().split()[:2])
+        return hk if re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]{40,200}", hk) else ""
     except OSError:
         return ""
 
@@ -73,8 +80,8 @@ def invalid_script(powershell):
 
 
 def script(code, ip, powershell):
-    host, local, _ = addresses(ip)
-    url = "http://%s:2324/pair/%s" % (ip, code)
+    host, local, safe_ip = addresses(ip)
+    url = "http://%s:2324/pair/%s" % (safe_ip, code)
     hk = host_key()
     if powershell:
         # cmd /c for ssh-keygen: PowerShell 5 and 7 pass an empty -N "" argument differently
@@ -85,10 +92,11 @@ $k = Join-Path $d 'id_ed25519'
 if (-not (Test-Path $k)) { cmd /c "ssh-keygen -q -t ed25519 -N """" -f ""$k""" | Out-Null }
 # the public half from the private key itself: an old id_ed25519.pub next to a newer key would not match it
 $pub = (cmd /c "ssh-keygen -y -f ""$k""" | Out-String).Trim()
-if (-not $pub) { $pub = (Get-Content "$k.pub" -Raw).Trim() }
+if (-not $pub -and (Test-Path "$k.pub")) { $pub = ((Get-Content "$k.pub" -Raw) + '').Trim() }
 $pub = ($pub -split ' ')[0..1] -join ' '
 # ssh refuses a key whose .pub file does not match it: keep the old file as .pub.bak and write the right one
-if ((Test-Path "$k.pub") -and -not ((Get-Content "$k.pub" -Raw).StartsWith($pub))) {
+$existing = if (Test-Path "$k.pub") { (Get-Content "$k.pub" -Raw) + '' } else { '' }
+if ((Test-Path "$k.pub") -and -not $existing.StartsWith($pub)) {
   Copy-Item "$k.pub" "$k.pub.bak" -Force; Set-Content -Path "$k.pub" -Value "$pub $env:USERNAME@$env:COMPUTERNAME" -Encoding ascii
 }
 $pub = "$pub $env:USERNAME@$env:COMPUTERNAME"
@@ -102,7 +110,7 @@ if (-not ((Test-Path $cfg) -and (Select-String -Path $cfg -Pattern '^Host %(host
 }
 Write-Host ''
 Write-Host 'Connected to your EO1. Type:  ssh %(host)s' -ForegroundColor Green
-''' % {"url": url, "host": host, "local": local, "ip": ip, "hk": hk}
+''' % {"url": url, "host": host, "local": local, "ip": safe_ip, "hk": hk}
     # Mac and Linux: the name works on a Mac; Linux gets the address (mDNS is not everywhere)
     return """#!/bin/sh
 set -e
@@ -120,7 +128,7 @@ hk='%(local)s,%(ip)s %(hk)s'; [ -z '%(hk)s' ] || grep -qxF "$hk" "$d/known_hosts
 grep -q '^Host %(host)s$' "$d/config" 2>/dev/null || printf '\\nHost %(host)s\\n  HostName %%s\\n  User eo1\\n' "$hn" >> "$d/config"
 echo
 echo "Connected to your EO1. Type:  ssh %(host)s"
-""" % {"url": url, "host": host, "local": local, "ip": ip, "hk": hk}
+""" % {"url": url, "host": host, "local": local, "ip": safe_ip, "hk": hk}
 
 
 def keys():
@@ -130,20 +138,39 @@ def keys():
         return []
 
 
+def _eo1_uid_gid():
+    try:
+        import pwd
+        pw = pwd.getpwnam("eo1")
+        return pw.pw_uid, pw.pw_gid
+    except (ImportError, KeyError):
+        return 1000, 1000
+
+
 def _write(lines):
     body = "".join(ln + "\n" for ln in lines)
-    os.makedirs(os.path.dirname(LIVE), exist_ok=True)
-    with open(LIVE + ".tmp", "w", encoding="utf-8") as f:
+    uid, gid = _eo1_uid_gid()
+    ssh_dir = os.path.dirname(LIVE)
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    os.chown(ssh_dir, uid, gid)
+    os.chmod(ssh_dir, 0o700)
+    tmp = LIVE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(body)
-    os.chmod(LIVE + ".tmp", 0o600)
-    os.replace(LIVE + ".tmp", LIVE)
-    for p in (os.path.dirname(LIVE), LIVE):
-        os.chown(p, 1000, 1000)
-    os.chmod(os.path.dirname(LIVE), 0o700)
-    with open("/run/eo1-authorized_keys", "w", encoding="utf-8") as f:
+    os.chown(tmp, uid, gid)
+    os.replace(tmp, LIVE)
+    run_tmp = "/run/eo1-authorized_keys"
+    fd = os.open(run_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(body)
-    subprocess.run(["eo1-stick-write", "--put", "/run/eo1-authorized_keys", SAVED], capture_output=True, timeout=60)
-    os.unlink("/run/eo1-authorized_keys")
+    try:
+        subprocess.run(["eo1-stick-write", "--put", run_tmp, SAVED], capture_output=True, timeout=60)
+    finally:
+        try:
+            os.unlink(run_tmp)
+        except OSError:
+            pass
     if lines:
         subprocess.run(["systemctl", "start", "ssh.service"], capture_output=True, timeout=30)
     else:
