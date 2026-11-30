@@ -12,7 +12,7 @@ J=$(docker exec $C nproc)
 docker cp "$ROOT/build/kernel-eo1.fragment" "$C:/src/kernel-eo1.fragment"
 docker cp "$ROOT/boot/eo1-dts.py" "$C:/src/eo1-dts.py"
 docker cp "$ROOT/build/kernel-ipu-alpha.py" "$C:/src/kernel-ipu-alpha.py"
-docker exec $C bash -c "set -eo pipefail; cd /src/linux-source-6.1
+docker exec -e "EO1_DTS_NO_EMMC=${EO1_DTS_NO_EMMC:-0}" -e "EO1_DTS_NO_HDMI=${EO1_DTS_NO_HDMI:-0}" $C bash -c "set -eo pipefail; cd /src/linux-source-6.1
 export ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- KBUILD_BUILD_USER=eo1 KBUILD_BUILD_HOST=eo1
 cp /config-armmp .config
 python3 /src/kernel-ipu-alpha.py /src/linux-source-6.1

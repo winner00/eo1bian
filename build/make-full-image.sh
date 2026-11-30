@@ -12,6 +12,8 @@
 #
 # Environment flags:
 #   SKIP_KERNEL=1      Skip custom kernel build and use Debian's stock armmp kernel (faster, no alpha cross-fades)
+#   NO_EMMC=1          Disable internal eMMC (usdhc4) in eo1.dtb to skip 120 s timeout on boards with dead eMMC
+#   CACHE_MB=0         If >0 (e.g. 4096), add a 2nd ext4 partition labeled CACHE to the .img.xz for /media/eo1gallery
 #   KEEP_CONTAINERS=0  Remove Docker build containers (eo1kbuild, eo1deb) after each stage to save disk space
 #
 # Output in out/release/:
@@ -27,6 +29,9 @@ BASE_VER="$(tr -d '\r\n' < "$ROOT_POSIX/overlay/etc/eo1bian-version" 2>/dev/null
 SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo "local")"
 VERSION="${1:-${BASE_VER}-custom.${SHORT_SHA}}"
 SKIP_KERNEL="${SKIP_KERNEL:-0}"
+NO_EMMC="${NO_EMMC:-0}"
+CACHE_MB="${CACHE_MB:-0}"
+export EO1_DTS_NO_EMMC="${EO1_DTS_NO_EMMC:-$NO_EMMC}"
 KEEP_CONTAINERS="${KEEP_CONTAINERS:-1}"
 
 OUT_POSIX="$ROOT_POSIX/out"
@@ -54,7 +59,7 @@ trap cleanup EXIT
 
 export MSYS_NO_PATHCONV=1
 
-echo "==> EO1bian full image build: $VERSION (SKIP_KERNEL=$SKIP_KERNEL, KEEP_CONTAINERS=$KEEP_CONTAINERS)"
+echo "==> EO1bian full image build: $VERSION (SKIP_KERNEL=$SKIP_KERNEL, NO_EMMC=$NO_EMMC, CACHE_MB=$CACHE_MB, KEEP_CONTAINERS=$KEEP_CONTAINERS)"
 
 # ------------------------------------------------------------------ 1) Custom EO1 kernel (optional)
 if [ "$SKIP_KERNEL" = "1" ]; then
@@ -175,6 +180,7 @@ docker run --rm --platform linux/amd64 \
 	-v "$ROOT:/src:ro" \
 	-v "$OUT_HOST:/o" \
 	-e "EO1_VERSION=$VERSION" \
+	-e "CACHE_MB=$CACHE_MB" \
 	debian:bookworm bash -c '
 		set -euo pipefail
 		export DEBIAN_FRONTEND=noninteractive
@@ -206,10 +212,23 @@ docker run --rm --platform linux/amd64 \
 		fi
 
 		IMG=/tmp/eo1bian.img
-		MB=$(( $(du -cm --apparent-size /o/6x_bootscript /o/zImage /o/uInitrd /o/eo1.dtb /o/rootfs.img /o/release/patches/10-eo1.tar.gz | tail -1 | cut -f1) + 160 ))
-		truncate -s "${MB}M" "$IMG"
-		printf "label: dos\nstart=2048, type=c, bootable\n" | sfdisk -q "$IMG"
-		mkfs.vfat -F 32 -n EO1BIAN --offset 2048 "$IMG" $(( (MB - 1) * 1024 )) >/dev/null
+		P1_MB=$(( $(du -cm --apparent-size /o/6x_bootscript /o/zImage /o/uInitrd /o/eo1.dtb /o/rootfs.img /o/release/patches/10-eo1.tar.gz | tail -1 | cut -f1) + 160 ))
+		case "$CACHE_MB" in ""|*[!0-9]*) echo "ERROR: CACHE_MB must be a non-negative integer" >&2; exit 1 ;; esac
+		if [ "$CACHE_MB" -gt 0 ]; then
+			TOTAL_MB=$(( P1_MB + CACHE_MB ))
+			truncate -s "${TOTAL_MB}M" "$IMG"
+			printf "label: dos\nstart=2048, size=%d, type=c, bootable\nstart=%d, type=83\n" \
+				$(( (P1_MB - 1) * 2048 )) $(( P1_MB * 2048 )) | sfdisk -q "$IMG"
+			mkfs.vfat -F 32 -n EO1BIAN --offset 2048 "$IMG" $(( (P1_MB - 1) * 1024 )) >/dev/null
+			mkfs.ext4 -q -L CACHE -O ^metadata_csum_seed \
+				-E "offset=$(( P1_MB * 1048576 )),lazy_itable_init=0,lazy_journal_init=0" \
+				"$IMG" "${CACHE_MB}M"
+			echo "added ${CACHE_MB}M ext4 CACHE partition for /media/eo1gallery"
+		else
+			truncate -s "${P1_MB}M" "$IMG"
+			printf "label: dos\nstart=2048, type=c, bootable\n" | sfdisk -q "$IMG"
+			mkfs.vfat -F 32 -n EO1BIAN --offset 2048 "$IMG" $(( (P1_MB - 1) * 1024 )) >/dev/null
+		fi
 
 		M="-i ${IMG}@@1M"
 		mcopy $M /o/6x_bootscript /o/zImage /o/uInitrd /o/eo1.dtb /o/rootfs.img ::/

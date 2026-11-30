@@ -54,6 +54,13 @@ eo1_vpu_firmware()
 {
 	[ -f "$1/usr/lib/firmware/vpu/vpu_fw_imx6q.bin" ] && return 0
 	[ -f /eo1lower/usr/lib/firmware/vpu/vpu_fw_imx6q.bin ] && return 0
+	if [ -f /eo1usb/firmware/vpu_fw_imx6q.bin ]; then
+		mkdir -p "$1/usr/lib/firmware/vpu"
+		cp /eo1usb/firmware/vpu_fw_imx6*.bin "$1/usr/lib/firmware/vpu/"
+		cp /eo1usb/firmware/vpu_fw_imx6*.bin "$1/usr/lib/firmware/"
+		eo1_log "video decoder firmware taken from the USB stick (/firmware)"
+		return 0
+	fi
 	sys=/dev/disk/by-label/SYSTEM
 	[ -b "$sys" ] || return 0
 	mkdir -p /eo1android

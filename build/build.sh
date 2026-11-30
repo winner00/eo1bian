@@ -55,7 +55,7 @@ if [ -f "$OUT/kernel/modules.tar.gz" ]; then
 	for f in zImage eo1.dtb eo1.dts config version modules.tar.gz; do docker cp "$OUT/kernel/$f" "$NAME:/build/kernel/$f"; done
 	docker exec "$NAME" sh -c 'tar -xzf /build/kernel/modules.tar.gz -C /usr && V=$(cat /build/kernel/version) && cp /build/kernel/config /boot/config-$V && depmod -a $V && echo "EO1 kernel $V added"'
 fi
-docker exec "$NAME" sh /build/finalize.sh
+docker exec -e "EO1_DTS_NO_EMMC=${EO1_DTS_NO_EMMC:-0}" -e "EO1_DTS_NO_HDMI=${EO1_DTS_NO_HDMI:-0}" "$NAME" sh /build/finalize.sh
 
 docker cp "$NAME:/out/." "$OUT/"
 

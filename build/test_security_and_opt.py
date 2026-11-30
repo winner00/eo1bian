@@ -245,6 +245,12 @@ class BuildConfigTests(unittest.TestCase):
         self.assertIn("CONFIG_RTC_DRV_M41T80=y", frag)
         self.assertIn("CONFIG_RD_LZ4=y", frag)
 
+    def test_eo1_dts_supports_no_emmc_option(self):
+        with open(os.path.join(REPO, "boot", "eo1-dts.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("EO1_DTS_NO_EMMC", src)
+        self.assertIn(r'find_node(src, r"mmc@219c000")', src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
