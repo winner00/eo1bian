@@ -569,7 +569,8 @@ def setup_message(view=(1080, 1920)):
         if len(_done_seen) > 8:
             _done_seen.clear()
             _done_seen[at] = seen
-        if time.monotonic() - seen < 90:
+        timeout = float(st.get("timeout", 30))
+        if not st.get("dismissed") and time.monotonic() - seen < timeout:
             head = ["to " + st["ssid"], ""] if st.get("ssid") and not st.get("title") else []
             return ("done|%s" % at, card(st.get("title") or "Connected",
                                          head + ["Open on your phone:" if st.get("title") else "Control this EO1 at",

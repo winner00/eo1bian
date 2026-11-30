@@ -918,6 +918,24 @@ def end_welcome():
         pass
 
 
+def dismiss_qr():
+    """Dismiss the active QR/address overlay immediately and wake the player back to pictures."""
+    p = "/run/eo1-setup-done.json"
+    try:
+        st = json.load(open(p))
+        if st.get("dismissed"):
+            return
+        st["dismissed"] = True
+        with open(p + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(p + ".tmp", p)
+        pid = native_player()
+        if pid:
+            os.kill(pid, signal.SIGUSR1)
+    except (OSError, ValueError):
+        pass
+
+
 SCHEDULE_WAKE = threading.Event()
 
 
@@ -1358,6 +1376,7 @@ class H(BaseHTTPRequestHandler):
         if not cmd and u.path in ("/", "/control"):   # the frame's own control page (commands need the token)
             try:
                 body = open(CONTROL_PAGE, "rb").read()
+                dismiss_qr()
                 return self.reply(200, "", ctype="text/html; charset=utf-8", body=body)
             except OSError:
                 pass
@@ -1367,6 +1386,8 @@ class H(BaseHTTPRequestHandler):
             return self.reply(403, "Invalid token")
         if cmd in WELCOME_ENDS:
             end_welcome()
+        if cmd in ("next", "prev"):
+            dismiss_qr()
         try:
             return self.run(cmd, q, c)
         except Exception as e:  # noqa
