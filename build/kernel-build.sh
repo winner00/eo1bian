@@ -22,7 +22,7 @@ make olddefconfig >/dev/null
 echo 'CONFIG_LOCALVERSION=\"-eo1\"' >> .config; make olddefconfig >/dev/null
 echo \"modules: \$(grep -c '=m' .config)  builtin: \$(grep -c '=y' .config)\"
 grep -E '^CONFIG_(KERNEL_LZ4|RD_LZ4|DRM_IMX|DRM_ETNAVIV|WLCORE_SDIO|EXTRA_FIRMWARE|MMC_SDHCI_ESDHC_IMX|EXT4_FS|OVERLAY_FS|RTC_DRV_M41T80)=' .config
-time make -j$J zImage dtbs modules >/tmp/kbuild.log 2>&1 || { grep -iE 'error:|fatal:|No rule to make|Stop\.' /tmp/kbuild.log | tail -40 || true; tail -20 /tmp/kbuild.log; exit 1; }
+time make -j$J zImage dtbs modules >/tmp/kbuild.log 2>&1 || { grep -n -B 3 -A 1 '\*\*\*' /tmp/kbuild.log | tail -40 || tail -20 /tmp/kbuild.log; exit 1; }
 grep -E 'error|Error|warning: unmet' /tmp/kbuild.log | head -20 || true
 ls -la arch/arm/boot/zImage
 V=\$(make -s kernelrelease); echo \"kernelrelease \$V\"
