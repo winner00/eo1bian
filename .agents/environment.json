@@ -1,0 +1,3 @@
+{
+  "install": "sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true && sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg shellcheck device-tree-compiler u-boot-tools libdrm-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev dosfstools mtools zip && python3 -m pip install --no-input --quiet pillow pillow-heif fonttools"
+}
