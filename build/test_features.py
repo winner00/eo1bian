@@ -250,6 +250,35 @@ class OrientationTests(unittest.TestCase):
             w = player_mod.welcome("192.168.1.50", view=(1920, 1080))
             self.assertEqual(w.size, (1920, 1080))
 
+    def test_qr_overlay_timeout_30s_and_dismiss(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "done.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"at": 12345.0, "url": "http://192.168.1.50:2324/", "title": "Control this EO1"}, f)
+            player_mod._done_seen.clear()
+            real_open = open
+            def fake_open(path, *a, **kw):
+                if path == "/run/eo1-setup-done.json":
+                    return real_open(p, *a, **kw)
+                if path in ("/run/eo1-install.json", "/run/eo1-setup-ap.json"):
+                    raise FileNotFoundError(path)
+                return real_open(path, *a, **kw)
+            with mock.patch("builtins.open", side_effect=fake_open), \
+                 mock.patch.object(player_mod.time, "monotonic", return_value=100.0):
+                msg = player_mod.setup_message()
+                self.assertIsNotNone(msg)
+                self.assertTrue(msg[0].startswith("done|"))
+            # After 30 seconds -> auto-dismisses
+            with mock.patch("builtins.open", side_effect=fake_open), \
+                 mock.patch.object(player_mod.time, "monotonic", return_value=130.5):
+                self.assertIsNone(player_mod.setup_message())
+            # When dismissed=True before 30s -> dismisses immediately
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"at": 12345.0, "url": "http://192.168.1.50:2324/", "title": "Control this EO1", "dismissed": True}, f)
+            with mock.patch("builtins.open", side_effect=fake_open), \
+                 mock.patch.object(player_mod.time, "monotonic", return_value=105.0):
+                self.assertIsNone(player_mod.setup_message())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
