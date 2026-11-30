@@ -9,7 +9,7 @@ set -euo pipefail
 VERSION="${1:?version, e.g. v1.0.0}"
 DEB="$(cd "$(dirname "$0")/.." && { pwd -W 2>/dev/null || pwd; })"
 OUT="$DEB/out"
-python -I "$(dirname "$0")/make-splash.py"
+python3 -I "$(dirname "$0")/make-splash.py"
 for f in 6x_bootscript zImage uInitrd eo1.dtb rootfs.img release/manifest.json release/patches/10-eo1.tar.gz state-default/splash.fb.gz state-default/last.jpg; do
 	[ -f "$OUT/$f" ] || { echo "missing: out/$f"; exit 1; }
 done
@@ -23,9 +23,9 @@ docker run --rm -v "$OUT:/o" -v "$DEB/stick:/stick:ro" debian:bookworm bash -c "
 	# a release image must come from a PUBLIC build: no SSH key baked in, no NXP VPU firmware (not redistributable)
 	if debugfs -R 'cat /home/eo1/.ssh/authorized_keys' /o/rootfs.img 2>/dev/null | grep -q .; then
 		echo 'rootfs.img holds an SSH key: rebuild it with  PUBLIC=1 bash debian/build/build.sh'; exit 1; fi
-	if debugfs -R 'ls /lib/firmware/vpu' /o/rootfs.img 2>/dev/null | grep -q vpu_fw; then
+	if debugfs -R 'ls /lib/firmware/vpu' /o/rootfs.img 2>/dev/null | grep -q vpu_fw || debugfs -R 'ls /lib/firmware' /o/rootfs.img 2>/dev/null | grep -q vpu_fw; then
 		echo 'rootfs.img holds the VPU firmware: rebuild it with  PUBLIC=1 bash debian/build/build.sh'; exit 1; fi
-	MB=\$(( \$(du -cm /o/6x_bootscript /o/zImage /o/uInitrd /o/eo1.dtb /o/rootfs.img /o/release/patches/10-eo1.tar.gz | tail -1 | cut -f1) + 160 ))
+	MB=\$(( \$(du -cm --apparent-size /o/6x_bootscript /o/zImage /o/uInitrd /o/eo1.dtb /o/rootfs.img /o/release/patches/10-eo1.tar.gz | tail -1 | cut -f1) + 160 ))
 	truncate -s \${MB}M \$IMG
 	echo 'label: dos
 start=2048, type=c, bootable' | sfdisk -q \$IMG

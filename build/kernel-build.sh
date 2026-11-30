@@ -12,7 +12,7 @@ J=$(docker exec $C nproc)
 docker cp "$ROOT/build/kernel-eo1.fragment" "$C:/src/kernel-eo1.fragment"
 docker cp "$ROOT/boot/eo1-dts.py" "$C:/src/eo1-dts.py"
 docker cp "$ROOT/build/kernel-ipu-alpha.py" "$C:/src/kernel-ipu-alpha.py"
-docker exec $C bash -c "set -e; cd /src/linux-source-6.1
+docker exec -e "EO1_DTS_NO_EMMC=${EO1_DTS_NO_EMMC:-0}" -e "EO1_DTS_NO_HDMI=${EO1_DTS_NO_HDMI:-0}" $C bash -c "set -eo pipefail; cd /src/linux-source-6.1
 export ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- KBUILD_BUILD_USER=eo1 KBUILD_BUILD_HOST=eo1
 cp /config-armmp .config
 python3 /src/kernel-ipu-alpha.py /src/linux-source-6.1
@@ -21,8 +21,9 @@ grep -E 'Value requested for|Previous value|Actual value' /tmp/merge.log | head 
 make olddefconfig >/dev/null
 echo 'CONFIG_LOCALVERSION=\"-eo1\"' >> .config; make olddefconfig >/dev/null
 echo \"modules: \$(grep -c '=m' .config)  builtin: \$(grep -c '=y' .config)\"
-grep -E '^CONFIG_(KERNEL_LZ4|DRM_IMX|DRM_ETNAVIV|WLCORE_SDIO|EXTRA_FIRMWARE|MMC_SDHCI_ESDHC_IMX|EXT4_FS|OVERLAY_FS)=' .config
-time make -j$J zImage dtbs modules 2>&1 | grep -E 'error|Error|warning: unmet' | head -20 || true
+grep -E '^CONFIG_(KERNEL_LZ4|RD_LZ4|DRM_IMX|DRM_ETNAVIV|WLCORE_SDIO|EXTRA_FIRMWARE|MMC_SDHCI_ESDHC_IMX|EXT4_FS|OVERLAY_FS|RTC_DRV_M41T80)=' .config
+time make -j$J zImage dtbs modules >/tmp/kbuild.log 2>&1 || { grep -n -B 3 -A 1 '\*\*\*' /tmp/kbuild.log | tail -40 || tail -20 /tmp/kbuild.log; exit 1; }
+grep -E 'error|Error|warning: unmet' /tmp/kbuild.log | head -20 || true
 ls -la arch/arm/boot/zImage
 V=\$(make -s kernelrelease); echo \"kernelrelease \$V\"
 rm -rf /tmp/mods && make -s modules_install INSTALL_MOD_PATH=/tmp/mods INSTALL_MOD_STRIP=1 >/dev/null

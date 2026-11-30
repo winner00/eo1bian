@@ -26,6 +26,7 @@
 </div>
 <script>
   var s = document.getElementById('s'), wrap = document.getElementById('wrap'), t0 = Date.now();
+  function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; }); }
   function line(ok, txt) { return '<div class="' + (ok ? 'ok' : 'bad') + '">' + (ok ? '✓ ' : '✗ ') + txt + '</div>'; }
   function check() {
     fetch('http://127.0.0.1:2324/bootstatus', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
@@ -39,9 +40,9 @@
         return;
       }
       var w = d.wifi || {};
-      var html = line(w.connected, w.connected ? 'Wi-Fi «' + w.ssid + '» · ' + (w.ip || '') : 'No Wi-Fi. Put the network name and password in <code>eo1.txt</code> on the USB stick.');
-      html += line(false, 'Looking for the server: <code>' + d.server + '</code>');
-      html += '<div class="muted" style="margin-top:14px">' + d.hostname + '.local · agent ' + d.version + '</div>';
+      var html = line(w.connected, w.connected ? 'Wi-Fi «' + esc(w.ssid) + '» · ' + esc(w.ip || '') : 'No Wi-Fi. Put the network name and password in <code>eo1.txt</code> on the USB stick.');
+      html += line(false, 'Looking for the server: <code>' + esc(d.server) + '</code>');
+      html += '<div class="muted" style="margin-top:14px">' + esc(d.hostname) + '.local · agent ' + esc(d.version) + '</div>';
       s.innerHTML = html;
       // the status box only appears when something takes too long (normal boot: the picture, then the server)
       if (Date.now() - t0 > 25000) { wrap.className = 'wrap show'; }

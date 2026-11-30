@@ -6,6 +6,8 @@ Runs as root (backlight sysfs, nmcli). In the optional browser mode it talks to 
 on 127.0.0.1:9222 (poll / reload / load URL) and takes screenshots with grim inside the cage session of user eo1.
 Config: /etc/eo1/eo1.conf (written by eo1-config from eo1.txt on the stick).
 """
+import glob
+import hmac
 import io
 import json
 import os
@@ -309,34 +311,56 @@ PAGE_FILES = {                                   # the control page as an app on
 
 GALLERY_KEYS = ("github_repo", "github_branch", "source", "immich_url", "immich_albums")
 IMMICH_KEY = STICK + "/state/immich-key"
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]{0,127}$")
+GALLERY_CONF_LOCK = threading.Lock()
+UPLOAD_DECODE_LOCK = threading.Lock()
+SHEET_LOCK = threading.Lock()
+SHEET_MAX_CACHE = 6
+
+
+def valid_branch(branch):
+    return bool(branch and BRANCH_RE.fullmatch(branch) and not branch.startswith("-")
+                and ".." not in branch and not branch.endswith("/") and "//" not in branch)
 
 
 def save_gallery_conf(**new):
     """The gallery settings (GitHub and Immich) into state/gallery.conf on the boot partition (they survive
     reboots; eo1-config reads them at boot) and, live, into eo1.conf."""
-    cur = conf()
-    vals = {k: new.get(k, cur.get(k, "")) for k in GALLERY_KEYS}
-    vals["github_branch"] = vals["github_branch"] or "eo1"
-    vals["source"] = vals["source"] or "auto"
-    with open("/run/eo1-gallery.conf", "w") as f:
-        f.write("".join("%s=%s\n" % (k, vals[k]) for k in GALLERY_KEYS))
-    sh(["eo1-stick-write", "--put", "/run/eo1-gallery.conf", STICK + "/state/gallery.conf"], timeout=60)
-    lines = [l for l in open(CONF).read().splitlines() if not l.startswith(tuple(k + "=" for k in GALLERY_KEYS))]
-    lines += ["%s=%s" % (k, vals[k]) for k in GALLERY_KEYS]
-    with open(CONF + ".tmp", "w") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(CONF + ".tmp", CONF)
-    return vals
+    with GALLERY_CONF_LOCK:
+        cur = conf()
+        vals = {k: str(new.get(k, cur.get(k, ""))).replace("\r", "").replace("\n", "") for k in GALLERY_KEYS}
+        vals["github_branch"] = vals["github_branch"] if valid_branch(vals["github_branch"]) else "eo1"
+        vals["source"] = vals["source"] or "auto"
+        with open("/run/eo1-gallery.conf", "w") as f:
+            f.write("".join("%s=%s\n" % (k, vals[k]) for k in GALLERY_KEYS))
+        sh(["eo1-stick-write", "--put", "/run/eo1-gallery.conf", STICK + "/state/gallery.conf"], timeout=60)
+        lines = [l for l in open(CONF).read().splitlines() if not l.startswith(tuple(k + "=" for k in GALLERY_KEYS))]
+        lines += ["%s=%s" % (k, vals[k]) for k in GALLERY_KEYS]
+        with open(CONF + ".tmp", "w") as f:
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(CONF + ".tmp", CONF)
+        return vals
 
 
 def put_secret(value, dst):
     """A key or token onto the boot partition's state/ (never into a URL, never into eo1.txt)."""
     tmp = "/run/eo1-secret.tmp"
-    with open(tmp, "w") as f:
-        os.chmod(tmp, 0o600)
-        f.write(value)
-    rc, _, err = sh(["eo1-stick-write", "--put", tmp, dst], timeout=60)
-    os.unlink(tmp)
+    try:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(value)
+        rc, _, err = sh(["eo1-stick-write", "--put", tmp, dst], timeout=60)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     if rc != 0:
         raise RuntimeError("could not save it: " + err.strip()[:120])
 
@@ -410,25 +434,38 @@ def save_upload(data, name):
     from PIL import Image, ImageOps
     if not os.path.ismount("/media/eo1gallery"):
         raise RuntimeError("the gallery storage is not mounted")
+    if os.statvfs("/media/eo1gallery").f_bavail * os.statvfs("/media/eo1gallery").f_frsize < 10 * 1024 * 1024:
+        raise RuntimeError("not enough free space on gallery storage")
     os.makedirs(UPLOADS, exist_ok=True)
-    im = Image.open(io.BytesIO(data))
-    im = ImageOps.exif_transpose(im) or im
-    if im.mode in ("RGBA", "LA", "P"):
-        im = im.convert("RGBA")
-        bg = Image.new("RGB", im.size, (0, 0, 0))
-        bg.paste(im, mask=im.getchannel("A"))
-        im = bg
-    im = im.convert("RGB")
-    w, h = im.size
-    s = min(1080 / w, 1920 / h)
-    if s < 1:
-        im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
     uid = "%d" % int(time.time() * 1000)
     path = os.path.join(UPLOADS, uid + ".jpg")
-    im.save(path + ".tmp", "JPEG", quality=92, subsampling=0, optimize=True)
-    with open(path + ".tmp", "rb") as f:
-        os.fsync(f.fileno())
-    os.replace(path + ".tmp", path)
+    tmp = path + ".tmp"
+    with UPLOAD_DECODE_LOCK:
+        im = Image.open(io.BytesIO(data))
+        if im.format == "JPEG":
+            im.draft("RGB", (1080 * 2, 1920 * 2))
+        im = ImageOps.exif_transpose(im) or im
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (0, 0, 0))
+            bg.paste(im, mask=im.getchannel("A"))
+            im = bg
+        im = im.convert("RGB")
+        w, h = im.size
+        s = min(1080 / w, 1920 / h)
+        if s < 1:
+            im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
+        try:
+            im.save(tmp, "JPEG", quality=92, subsampling=0, optimize=True)
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     title = os.path.splitext(os.path.basename(name or ""))[0].replace("_", " ")[:80] or "From your phone"
     entry = {"id": uid, "title": title, "added": int(time.time())}
     with UPLOADS_LOCK:
@@ -508,6 +545,23 @@ def album_items(album=None):
 SHEET_COLS, SHEET_W, SHEET_H = 4, 120, 213       # an album's contact sheet: 4 across, 9:16 cells
 
 
+def _evict_sheet_cache(keep_path, run_dir="/run"):
+    """Keep at most SHEET_MAX_CACHE cached album contact sheets in /run (tmpfs)."""
+    sheets = []
+    for p in glob.glob(os.path.join(run_dir, "eo1-sheet-*.jpg")):
+        try:
+            sheets.append((os.path.getmtime(p), p))
+        except OSError:
+            pass
+    sheets.sort(reverse=True)
+    for _, p in sheets[SHEET_MAX_CACHE:]:
+        if p != keep_path:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def album_sheet(album, limit=80):
     """One JPEG with small pictures of an album (for the live remote's picture browser) and the ids in its order.
     Cached in /run until the album changes."""
@@ -517,22 +571,38 @@ def album_sheet(album, limit=80):
     items = album_items(album)[:limit]
     key = hashlib.sha1(json.dumps([album] + [i[0] for i in items]).encode()).hexdigest()[:16]
     cache = "/run/eo1-sheet-%s.jpg" % key
-    if not os.path.exists(cache):
-        rows = max(1, (len(items) + SHEET_COLS - 1) // SHEET_COLS)
-        sheet = Image.new("RGB", (SHEET_COLS * SHEET_W, rows * SHEET_H), (20, 17, 15))
-        for n, (_, _, _, path) in enumerate(items):
+    with SHEET_LOCK:
+        if not os.path.exists(cache):
+            rows = max(1, (len(items) + SHEET_COLS - 1) // SHEET_COLS)
+            sheet = Image.new("RGB", (SHEET_COLS * SHEET_W, rows * SHEET_H), (20, 17, 15))
+            for n, (_, _, _, path) in enumerate(items):
+                try:
+                    im = Image.open(path)
+                    im.draft("RGB", (SHEET_W * 2, SHEET_H * 2))
+                    im = ImageOps.fit(im.convert("RGB"), (SHEET_W, SHEET_H))
+                    sheet.paste(im, ((n % SHEET_COLS) * SHEET_W, (n // SHEET_COLS) * SHEET_H))
+                except Exception:  # noqa: BLE001 - one unreadable picture leaves its cell dark
+                    pass
+            tmp = cache + ".tmp"
             try:
-                im = Image.open(path)
-                im.draft("RGB", (SHEET_W * 2, SHEET_H * 2))
-                im = ImageOps.fit(im.convert("RGB"), (SHEET_W, SHEET_H))
-                sheet.paste(im, ((n % SHEET_COLS) * SHEET_W, (n // SHEET_COLS) * SHEET_H))
-            except Exception:  # noqa: BLE001 - one unreadable picture leaves its cell dark
+                sheet.save(tmp, "JPEG", quality=62)
+                os.replace(tmp, cache)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            _evict_sheet_cache(cache)
+        else:
+            try:
+                os.utime(cache, None)
+            except OSError:
                 pass
-        sheet.save(cache + ".tmp", "JPEG", quality=62)
-        os.replace(cache + ".tmp", cache)
+        raw = open(cache, "rb").read()
     return {"album": album, "cols": SHEET_COLS, "w": SHEET_W, "h": SHEET_H,
             "items": [{"id": i[0], "title": i[1]} for i in items],
-            "img": base64.b64encode(open(cache, "rb").read()).decode()}
+            "img": base64.b64encode(raw).decode()}
 
 
 HIDDEN_LOCK = threading.RLock()
@@ -956,19 +1026,50 @@ def nm(*args, timeout=20):
     return sh(["nmcli", "-t", *args], timeout=timeout)
 
 
-def wifi_status():
+_WIFI_CACHE = {"at": 0.0, "val": None}
+_WIFI_LOCK = threading.Lock()
+_NTP_CACHE = {"at": 0.0, "val": False}
+_NTP_LOCK = threading.Lock()
+
+
+def wifi_status(fresh=False):
+    now = time.monotonic()
+    with _WIFI_LOCK:
+        if not fresh and _WIFI_CACHE["val"] is not None and now - _WIFI_CACHE["at"] < 5.0:
+            return dict(_WIFI_CACHE["val"])
     if not eo1wifi.nm_mode():
-        return eo1wifi.status()
-    _, out, _ = nm("-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi")
-    ssid, sig = None, None
-    for line in out.splitlines():
-        p = line.split(":")
-        if len(p) >= 3 and p[0] == "yes":
-            ssid, sig = p[1], p[2]
-    _, ipout, _ = sh("ip -4 -o addr show")
-    ips = [l.split()[3].split("/")[0] for l in ipout.splitlines() if " lo " not in l]
-    return {"connected": ssid is not None, "ssid": ssid, "signal": int(sig) if sig and sig.isdigit() else None,
-            "ip": ips[0] if ips else None}
+        res = eo1wifi.status()
+    else:
+        _, out, _ = nm("-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi")
+        ssid, sig = None, None
+        for line in out.splitlines():
+            p = line.split(":")
+            if len(p) >= 3 and p[0] == "yes":
+                ssid, sig = p[1], p[2]
+        _, ipout, _ = sh("ip -4 -o addr show")
+        ips = [l.split()[3].split("/")[0] for l in ipout.splitlines() if " lo " not in l]
+        res = {"connected": ssid is not None, "ssid": ssid, "signal": int(sig) if sig and sig.isdigit() else None,
+               "ip": ips[0] if ips else None}
+    with _WIFI_LOCK:
+        _WIFI_CACHE["at"] = time.monotonic()
+        _WIFI_CACHE["val"] = dict(res)
+    return res
+
+
+def ntp_synced(fresh=False):
+    now = time.monotonic()
+    with _NTP_LOCK:
+        if not fresh and _NTP_CACHE["at"] and now - _NTP_CACHE["at"] < 30.0:
+            return _NTP_CACHE["val"]
+    try:
+        synced = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                                capture_output=True, text=True, timeout=5).stdout.strip() == "yes"
+    except Exception:  # noqa: BLE001
+        synced = False
+    with _NTP_LOCK:
+        _NTP_CACHE["at"] = time.monotonic()
+        _NTP_CACHE["val"] = synced
+    return synced
 
 
 def server_reachable(url):
@@ -1022,7 +1123,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/upload":                   # a picture from the control page: the raw file as the body
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             c = conf()
-            if c.get("token") and q.get("token", "") != c["token"]:
+            if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
                 return self.reply(403, "Invalid token")
             if not 0 < n <= 40_000_000:
                 return self.reply(413, "picture too large (40 MB max)")
@@ -1057,12 +1158,12 @@ class H(BaseHTTPRequestHandler):
                 # 200 with a message: an HTTP error looks like a crash in PowerShell
                 return self.reply(200, "", ctype="text/plain; charset=utf-8", body=pairing.invalid_script(ps).encode())
             return self.reply(200, "", ctype="text/plain; charset=utf-8",
-                              body=pairing.script(m.group(1), wifi_status().get("ip") or "", ps).encode())
+                              body=pairing.script(m.group(1), wifi_status(fresh=True).get("ip") or "", ps).encode())
         m = re.fullmatch(r"/pair/(\d{4})/info", u.path)
         if m:                                     # the /pc page checks the code and shows the commands
             if not pairing.check(m.group(1)):
                 return self.reply(403, "That code is not valid (any more)")
-            return self.reply(200, "ok", {"commands": pairing.commands(m.group(1), wifi_status().get("ip") or "")})
+            return self.reply(200, "ok", {"commands": pairing.commands(m.group(1), wifi_status(fresh=True).get("ip") or "")})
         if not cmd and (u.path == "/pc" or (u.path == "/" and self.server.server_port == 80)):   # plain eo1.local too
             try:
                 return self.reply(200, "", ctype="text/html; charset=utf-8", body=open(PC_PAGE, "rb").read())
@@ -1096,7 +1197,7 @@ class H(BaseHTTPRequestHandler):
                 pass
         if not cmd:
             return self.reply(200, f"EO1 agent {VERSION} - use ?cmd=...&token=...")
-        if c.get("token") and q.get("token", "") != c["token"]:
+        if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
             return self.reply(403, "Invalid token")
         if cmd in WELCOME_ENDS:
             end_welcome()
@@ -1150,8 +1251,7 @@ class H(BaseHTTPRequestHandler):
                 n_gal = len(json.load(open(os.path.join(gal, "manifest.json"))).get("items", []))
             except (OSError, ValueError):
                 n_gal = 0
-            ntp = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
-                                 text=True, timeout=5).stdout.strip() == "yes"
+            ntp = ntp_synced()
             return self.reply(200, "status", {
                 "showing": ps, "screenOn": screen_is_on(), "brightness": current_brightness(),
                 "wanted": STATE["brightness"], "nightCap": night_cap(), "auto": AUTO["on"],
@@ -1282,8 +1382,7 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(400, "value: milliseconds since 1970")
             if not 1704067200 <= t <= 4102444800:  # 2024-01-01 .. 2100-01-01
                 return self.reply(400, "value: timestamp out of range")
-            ntp = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
-                                 text=True, timeout=5).stdout.strip() == "yes"
+            ntp = ntp_synced(fresh=True)
             tz = q.get("tz", "")
             # the phone's time zone, when eo1.txt does not set one: kept in state/timezone for the next boots
             if tz and not conf().get("timezone") and re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", tz) \
@@ -1388,7 +1487,7 @@ class H(BaseHTTPRequestHandler):
         if cmd == "pairStart":
             # connect a computer: a one-time code (10 minutes) and the commands that use it
             code, expires = pairing.start()
-            ip = wifi_status().get("ip") or ""
+            ip = wifi_status(fresh=True).get("ip") or ""
             host, local, _ = pairing.addresses(ip)
             return self.reply(200, "Code " + code, {"code": code, "expires": expires, "pcUrl": "http://" + local,
                                                      "pcUrlIp": "http://%s:2324/pc" % ip,
@@ -1401,6 +1500,8 @@ class H(BaseHTTPRequestHandler):
             if v == "pair":
                 server = q.get("server", "").strip().rstrip("/") or None
                 token = q.get("ntfytoken", "").strip() or None
+                if token and self.command != "POST":
+                    return self.reply(405, "use POST (the token must not be in a URL)")
                 if server and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._/-]*)?", server):
                     return self.reply(400, "server: an https:// address")
                 if token and (not server or not ntfyremote.TOKEN_RE.match(token)):
@@ -1436,7 +1537,7 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200 if ok else 400, "Computer removed" if ok else "No such computer")
         if cmd == "showAddress":
             # the control page's address and QR code on the screen for a minute (a 4 s press on the button)
-            w = wifi_status()
+            w = wifi_status(fresh=True)
             if not w.get("ip"):
                 return self.reply(400, "No network")
             with open("/run/eo1-setup-done.json.tmp", "w") as f:
@@ -1460,6 +1561,8 @@ class H(BaseHTTPRequestHandler):
                 nets = []
             return self.reply(200, "Scan", {"networks": nets})
         if cmd == "setupWifi":
+            if self.command != "POST":
+                return self.reply(405, "use POST (the password must not be in a URL)")
             ssid, psk = q.get("ssid", ""), q.get("psk", "")
             if not os.path.exists("/run/eo1-setup-ap.json"):
                 return self.reply(400, "The setup Wi-Fi is not running")
@@ -1575,7 +1678,7 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue())
             return self.reply(200, "", ctype="image/png", body=png)
         if cmd == "wifiStatus":
-            return self.reply(200, "Wi-Fi status", wifi_status())
+            return self.reply(200, "Wi-Fi status", wifi_status(fresh=True))
         if cmd == "wifiScan":
             if not eo1wifi.nm_mode():
                 return self.reply(200, "Scan", {"networks": eo1wifi.scan()})
@@ -1601,6 +1704,8 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(400, "source: auto, server or github")
             if repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
                 return self.reply(400, "repo: owner/name")
+            if not valid_branch(branch):
+                return self.reply(400, "branch: invalid branch name")
             token = q.get("github_token", "").strip()   # not "token": that is the agent's own access word
             if token:
                 try:
@@ -1706,12 +1811,12 @@ FB_W, FB_H = 1920, 1080          # the panel as U-Boot/the framebuffer see it (l
 SPLASH_MIN_INTERVAL = 1800
 
 
-def splash_images(jpeg_bytes, rotate):
-    """The picture as the frame shows it (fit: contain on black) in three forms:
-    bmp  - 8-bit BMP on the raw landscape framebuffer, rotated the way cage rotates the desktop (clockwise
-           degrees), for U-Boot's "bmp display" ~2 s after power-on;
+def splash_images(jpeg_bytes, rotate, want=("bmp", "fb", "jpeg", "rgba")):
+    """The picture as the frame shows it (fit: contain on black) in the requested forms:
+    bmp  - 8-bit BMP on the raw landscape framebuffer (kept for make-splash.py compatibility);
     fb   - the same as raw little-endian RGB565 (what imx-drm's fb0 uses), gzipped, for the initramfs;
-    jpeg - upright, as the desktop shows it, for boot.html while Chromium waits for the server."""
+    jpeg - upright, as the desktop shows it, for boot.html / player last picture;
+    rgba - upright, 32-bit BGRA gzipped for cage in legacy browser mode."""
     import gzip
     from PIL import Image, ImageOps
     im = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
@@ -1719,16 +1824,32 @@ def splash_images(jpeg_bytes, rotate):
     desk = (FB_H, FB_W) if r in (90, 270) else (FB_W, FB_H)
     canvas = ImageOps.pad(im, desk, color=(0, 0, 0))
     fb = canvas.rotate((360 - r) % 360, expand=True) if r else canvas
-    bmp = io.BytesIO()
-    fb.convert("P", palette=Image.ADAPTIVE, colors=256).save(bmp, "BMP")
-    raw = gzip.compress(fb.convert("BGR;16").tobytes(), compresslevel=6)
-    jpeg = io.BytesIO()
-    canvas.save(jpeg, "JPEG", quality=88)
-    # upright, 32-bit BGRA (DRM_FORMAT_ARGB8888 little-endian) for the patched cage: shown as the compositor's
-    # background until the browser's first frame, so the panel never goes black between the initramfs splash
-    # and Chromium
-    rgba = gzip.compress(canvas.convert("RGBA").tobytes("raw", "BGRA"), compresslevel=6)
-    return {"bmp": bmp.getvalue(), "fb": raw, "jpeg": jpeg.getvalue(), "rgba": rgba}
+    out = {}
+    if "bmp" in want:
+        bmp = io.BytesIO()
+        fb.convert("P", palette=Image.ADAPTIVE, colors=256).save(bmp, "BMP")
+        out["bmp"] = bmp.getvalue()
+    if "fb" in want:
+        try:
+            fb565 = fb.convert("BGR;16").tobytes()
+        except ValueError:
+            raw_rgb = fb.tobytes()
+            buf565 = bytearray((len(raw_rgb) // 3) * 2)
+            j = 0
+            for i in range(0, len(raw_rgb), 3):
+                v = ((raw_rgb[i] & 0xF8) << 8) | ((raw_rgb[i + 1] & 0xFC) << 3) | (raw_rgb[i + 2] >> 3)
+                buf565[j] = v & 0xFF
+                buf565[j + 1] = v >> 8
+                j += 2
+            fb565 = bytes(buf565)
+        out["fb"] = gzip.compress(fb565, compresslevel=6)
+    if "jpeg" in want:
+        jpeg = io.BytesIO()
+        canvas.save(jpeg, "JPEG", quality=88)
+        out["jpeg"] = jpeg.getvalue()
+    if "rgba" in want:
+        out["rgba"] = gzip.compress(canvas.convert("RGBA").tobytes("raw", "BGRA"), compresslevel=6)
+    return out
 
 
 def _splash_source(c):
@@ -1759,7 +1880,7 @@ def splash_thread():
     """Keep state/splash.fb.gz and state/last.jpg on the boot partition = the picture currently on the frame,
     so the next boot shows it ~2 s after power-on."""
     last_url, last_write = None, 0.0
-    time.sleep(120)       # the image work (quantize + gzip, ~5 s CPU) must not compete with the boot
+    time.sleep(120)       # the image work must not compete with the boot
     while True:
         now_wanted = SPLASH_NOW.wait(20)
         SPLASH_NOW.clear()
@@ -1776,7 +1897,6 @@ def splash_thread():
             if url == last_url or (not now_wanted and last_write and time.monotonic() - last_write < SPLASH_MIN_INTERVAL):
                 continue
             data = loader()
-            imgs = splash_images(data, c.get("rotate", "270"))
             # no splash.bmp any more: the EO1 U-Boot never shows it (2 MB on a 20 MB boot partition)
             names = {"fb": "splash.fb.gz", "jpeg": "last.jpg", "rgba": "splash.rgba.gz"}
             stale = ""
@@ -1784,16 +1904,24 @@ def splash_thread():
                 # the cage background is only for player=browser; 4 MB the 20 MB boot partition cannot spare
                 del names["rgba"]
                 stale = f"rm -f {STICK}/state/splash.rgba.gz; "
-            for k, n in names.items():
-                with open("/run/" + n, "wb") as f:
-                    f.write(imgs[k])
-            script = stale + " && ".join(f"cp -f /run/{n} {STICK}/state/{n}.tmp && mv -f {STICK}/state/{n}.tmp {STICK}/state/{n}"
-                                 for n in names.values())
-            rc, _, err = sh(["eo1-stick-write", "sh", "-c", script], timeout=120)
-            if rc == 0:
-                last_url, last_write = url, time.monotonic()
-            else:  # e.g. the partition was full: never leave half-written .tmp files behind
-                sh(["eo1-stick-write", "sh", "-c", f"rm -f {STICK}/state/*.tmp"], timeout=60)
+            imgs = splash_images(data, c.get("rotate", "270"), want=tuple(names))
+            try:
+                for k, n in names.items():
+                    with open("/run/" + n, "wb") as f:
+                        f.write(imgs[k])
+                script = stale + " && ".join(f"cp -f /run/{n} {STICK}/state/{n}.tmp && mv -f {STICK}/state/{n}.tmp {STICK}/state/{n}"
+                                     for n in names.values())
+                rc, _, err = sh(["eo1-stick-write", "sh", "-c", script], timeout=120)
+                if rc == 0:
+                    last_url, last_write = url, time.monotonic()
+                else:  # e.g. the partition was full: never leave half-written .tmp files behind
+                    sh(["eo1-stick-write", "sh", "-c", f"rm -f {STICK}/state/*.tmp"], timeout=60)
+            finally:
+                for n in names.values():
+                    try:
+                        os.unlink("/run/" + n)
+                    except OSError:
+                        pass
         except Exception:  # noqa - the splash is cosmetic; never let it kill the agent
             pass
 
@@ -1908,6 +2036,8 @@ def main():
     threading.Thread(target=welcome_upload_thread, daemon=True).start()
     # the live remote: started a little later, once this agent answers on its own port
     threading.Timer(5, ntfyremote.start, args=(local_api, lambda w: panel_shot(w, 70, True, conf()))).start()
+
+    ThreadingHTTPServer.daemon_threads = True
 
     def port80():                             # the short forms: eo1.local/pc and eo1.local/<code> (no :2324)
         try:

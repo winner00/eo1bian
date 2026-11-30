@@ -25,8 +25,9 @@
  * timestamps moved on by the clip length per pass (a seamless loop: the decoder never drains). The appsink
  * answers the allocation query with VideoMeta support, so the decoder hands over its own dmabufs (1088-line
  * buffers) instead of copying every frame to 1080 lines.
- * Build: gcc -O2 -o eo1-layers eo1-layers.c $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0
- *        gstreamer-video-1.0 gstreamer-allocators-1.0 libdrm)
+ * Build: gcc -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -o eo1-layers eo1-layers.c
+ *        $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0
+ *        gstreamer-allocators-1.0 libdrm)
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,9 +52,19 @@
 #define CARD "/dev/dri/by-path/platform-display-subsystem-card"
 
 static int fd;
+static int wake_efd = -1;
 static uint32_t conn_id, crtc_id, mode_blob;
 static drmModeModeInfo mode;
 static int W, H;
+
+static void wake_main(void)
+{
+	if (wake_efd >= 0) {
+		uint64_t one = 1;
+		ssize_t r = write(wake_efd, &one, sizeof one);
+		(void)r;
+	}
+}
 
 /* ------------------------------------------------------------------ small helpers */
 static double now(void)
@@ -391,6 +403,13 @@ static GstPadProbeReturn alloc_probe(GstPad *pad, GstPadProbeInfo *info, gpointe
 	return GST_PAD_PROBE_OK;
 }
 
+static GstFlowReturn on_new_sample(GstElement *sink, gpointer data)
+{
+	(void)sink; (void)data;
+	wake_main();
+	return GST_FLOW_OK;
+}
+
 static gpointer loader(gpointer data)
 {
 	Src *s = data;
@@ -405,6 +424,7 @@ static gpointer loader(gpointer data)
 		snprintf(s->err, sizeof s->err, "demux: %s", e ? e->message : "?");
 		g_clear_error(&e);
 		g_atomic_int_set(&s->failed, 1);
+		wake_main();
 		return NULL;
 	}
 	GstAppSink *sk = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(p), "s"));
@@ -450,25 +470,29 @@ static gpointer loader(gpointer data)
 	if (!s->aus->len || !GST_CLOCK_TIME_IS_VALID(first)) {
 		snprintf(s->err, sizeof s->err, "no H.264 video in the file");
 		g_atomic_int_set(&s->failed, 1);
+		wake_main();
 		return NULL;
 	}
 	s->period = end > first ? end - first : dur_guess * s->aus->len;
 	if (s->period == 0) {
 		snprintf(s->err, sizeof s->err, "no H.264 video duration in the file");
 		g_atomic_int_set(&s->failed, 1);
+		wake_main();
 		return NULL;
 	}
 	s->pipe = gst_parse_launch("appsrc name=in format=time block=true max-bytes=1500000 ! "
 				   "v4l2h264dec capture-io-mode=dmabuf ! video/x-raw,format=YUY2 ! "
-				   "appsink name=sink sync=true max-buffers=2", &e);
+				   "appsink name=sink sync=true max-buffers=2 emit-signals=true", &e);
 	if (!s->pipe) {
 		snprintf(s->err, sizeof s->err, "decoder: %s", e ? e->message : "?");
 		g_clear_error(&e);
 		g_atomic_int_set(&s->failed, 1);
+		wake_main();
 		return NULL;
 	}
 	s->in = GST_APP_SRC(gst_bin_get_by_name(GST_BIN(s->pipe), "in"));
 	s->sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(s->pipe), "sink"));
+	g_signal_connect(s->sink, "new-sample", G_CALLBACK(on_new_sample), NULL);
 	GstPad *sp = gst_element_get_static_pad(GST_ELEMENT(s->sink), "sink");
 	gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, alloc_probe, NULL, NULL);
 	gst_object_unref(sp);
@@ -478,10 +502,12 @@ static gpointer loader(gpointer data)
 	if (gst_element_set_state(s->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
 		snprintf(s->err, sizeof s->err, "the decoder does not start");
 		g_atomic_int_set(&s->failed, 1);
+		wake_main();
 		return NULL;
 	}
 	s->feeder = g_thread_new("feeder", feeder, s);
 	g_atomic_int_set(&s->ready, 1);
+	wake_main();
 	return NULL;
 }
 
@@ -770,9 +796,12 @@ static gpointer reader(gpointer data)
 {
 	(void)data;
 	char line[2048];
-	while (fgets(line, sizeof line, stdin))
+	while (fgets(line, sizeof line, stdin)) {
 		g_async_queue_push(cmds, g_strdup(line));
+		wake_main();
+	}
 	g_async_queue_push(cmds, g_strdup("quit\n"));
+	wake_main();
 	return NULL;
 }
 
@@ -824,6 +853,7 @@ int main(int argc, char **argv)
 	gst_init(&argc, &argv);
 	if (setup())
 		return 1;
+	wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	cmds = g_async_queue_new_full(g_free);
 	g_thread_new("stdin", reader, NULL);
 	reply("ready %dx%d %s", W, H, alpha_prop ? "alpha" : "noalpha");
@@ -833,9 +863,33 @@ int main(int argc, char **argv)
 	int nxt = -1;                 /* the layer being faded in (or revealed) */
 	int fade_ms = 0, modeset = 1, done = 0;
 	double t0 = 0, fstart = 0;
+	drmEventContext drm_ev = {.version = 3, .page_flip_handler2 = flip_handler};
 	while (!done) {
-		int busy = nxt >= 0 || (cur >= 0 && src[cur] && src[cur]->video);
-		char *c = busy ? g_async_queue_timeout_pop(cmds, 4000) : g_async_queue_timeout_pop(cmds, 250000);
+		char *c = g_async_queue_try_pop(cmds);
+		if (!c) {
+			if (wake_efd >= 0) {
+				int timeout_ms = 250;
+				if (nxt >= 0)
+					timeout_ms = (fstart > 0 && fade_ms > 0) ? 16 : 100;
+				struct pollfd pfds[2] = {
+					{.fd = wake_efd, .events = POLLIN},
+					{.fd = fd, .events = flip_pending ? POLLIN : 0},
+				};
+				if (poll(pfds, 2, timeout_ms) > 0) {
+					if (pfds[0].revents & POLLIN) {
+						uint64_t v;
+						ssize_t r = read(wake_efd, &v, sizeof v);
+						(void)r;
+					}
+					if (pfds[1].revents & POLLIN)
+						drmHandleEvent(fd, &drm_ev);
+				}
+				c = g_async_queue_try_pop(cmds);
+			} else {
+				int busy = nxt >= 0 || (cur >= 0 && src[cur] && src[cur]->video);
+				c = busy ? g_async_queue_timeout_pop(cmds, 4000) : g_async_queue_timeout_pop(cmds, 250000);
+			}
+		}
 		if (c) {
 			char path[1024];
 			int is_video = 0, ms = 0;
@@ -892,10 +946,8 @@ int main(int argc, char **argv)
 		/* drain flip events without waiting */
 		if (flip_pending) {
 			struct pollfd pfd = {.fd = fd, .events = POLLIN};
-			if (poll(&pfd, 1, 0) > 0) {
-				drmEventContext ev = {.version = 3, .page_flip_handler2 = flip_handler};
-				drmHandleEvent(fd, &ev);
-			}
+			if (poll(&pfd, 1, 0) > 0)
+				drmHandleEvent(fd, &drm_ev);
 		}
 		for (int i = 0; i < 2; i++) {
 			check_bus(src[i]);
@@ -962,5 +1014,7 @@ int main(int argc, char **argv)
 	}
 	for (int i = 0; i < 2; i++)
 		destroy(src[i], &L[i]);
+	if (wake_efd >= 0)
+		close(wake_efd);
 	return 0;
 }

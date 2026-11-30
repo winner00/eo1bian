@@ -1,0 +1,58 @@
+name: Build Full EO1bian Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (defaults to <version>-custom.<sha>)"
+        required: false
+        default: ""
+      skip_kernel:
+        description: "Skip custom kernel cross-compile and use Debian stock armmp kernel (faster, no alpha cross-fades)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-full-image:
+    name: Build full EO1bian USB image (.zip & .img.xz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift
+          df -h /
+
+      - name: Set up QEMU for ARMv7 Docker builds
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Build full EO1bian image
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          SKIP_KERNEL: ${{ inputs.skip_kernel && '1' || '0' }}
+          KEEP_CONTAINERS: "0"
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            bash build/make-full-image.sh "$INPUT_VERSION"
+          else
+            bash build/make-full-image.sh
+          fi
+
+      - name: Upload full image artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eo1bian-full-image-${{ github.sha }}
+          path: |
+            out/release/eo1bian-*.zip
+            out/release/eo1bian-*.zip.sha256
+            out/release/eo1bian-*.img.xz
+            out/release/eo1bian-*.img.xz.sha256
+          retention-days: 14

@@ -9,7 +9,7 @@ usr/local/lib/eo1/save-wifi usr/local/lib/eo1/buttons.py usr/local/lib/eo1/agent
 usr/local/lib/eo1/player.py usr/local/lib/eo1/player-layers.py usr/local/lib/eo1/player-start
 usr/local/lib/eo1/gallery-sync.py usr/local/lib/eo1/eo-art-rescue.py usr/local/lib/eo1/pairing.py usr/local/lib/eo1/ntfyremote.py usr/local/lib/eo1/qrcodegen.py usr/share/eo1/setup.html usr/share/eo1/pc.html etc/systemd/system/media-eo1gallery.mount etc/systemd/system/eo1-gallery-sync.service
 etc/systemd/system/eo1-gallery-sync.timer
-etc/systemd/system/eo1-player.service
+etc/systemd/system/eo1-config.service etc/systemd/system/eo1-player.service
 etc/systemd/system/eo1-kiosk.service etc/systemd/system/eo1-agent.service etc/systemd/system/eo1-buttons.service
 etc/systemd/system/eo1-trial.service etc/systemd/system/eo1-trace.service etc/systemd/system/eo1-preload.service
 etc/systemd/system/eo1-bootlog.service etc/systemd/system/eo1-bootlog.timer etc/systemd/system/eo1-seed.service

@@ -15,13 +15,14 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
 	docker rm -f "$NAME" >/dev/null 2>&1 || true
 	docker run -d --name "$NAME" --platform linux/arm/v7 debian:bookworm sleep infinity >/dev/null
 	docker cp "$ROOT/build/debian.sources" "$NAME:/etc/apt/sources.list.d/debian.sources"
-	docker exec "$NAME" sh -c "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $(grep -vx tailscale "$ROOT/build/packages.txt" | tr '\n' ' ')"
+	PKGS=$(tr -d '\r' < "$ROOT/build/packages.txt" | grep -vx tailscale | tr '\n' ' ')
+	docker exec "$NAME" sh -c "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PKGS"
 fi
 # Tailscale's own Debian repository: remote access (off until the owner turns it on on the control page)
 docker cp "$ROOT/build/tailscale-archive-keyring.gpg" "$NAME:/usr/share/keyrings/tailscale-archive-keyring.gpg"
 docker cp "$ROOT/build/tailscale.list" "$NAME:/etc/apt/sources.list.d/tailscale.list"
 # packages added to packages.txt since the container was made (it is kept between builds)
-MISSING=$(tr '\n' ' ' < "$ROOT/build/packages.txt" | docker exec -i "$NAME" sh -c 'for p in $(cat); do dpkg -s "$p" >/dev/null 2>&1 || printf "%s " "$p"; done')
+MISSING=$(tr -d '\r' < "$ROOT/build/packages.txt" | tr '\n' ' ' | docker exec -i "$NAME" sh -c 'for p in $(cat); do dpkg-query -W -f="${Status}\n" "$p" 2>/dev/null | grep -qx "install ok installed" || printf "%s " "$p"; done')
 if [ -n "$MISSING" ]; then
 	echo "installing new packages: $MISSING"
 	docker exec "$NAME" sh -c "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $MISSING"
@@ -54,7 +55,7 @@ if [ -f "$OUT/kernel/modules.tar.gz" ]; then
 	for f in zImage eo1.dtb eo1.dts config version modules.tar.gz; do docker cp "$OUT/kernel/$f" "$NAME:/build/kernel/$f"; done
 	docker exec "$NAME" sh -c 'tar -xzf /build/kernel/modules.tar.gz -C /usr && V=$(cat /build/kernel/version) && cp /build/kernel/config /boot/config-$V && depmod -a $V && echo "EO1 kernel $V added"'
 fi
-docker exec "$NAME" sh /build/finalize.sh
+docker exec -e "EO1_DTS_NO_EMMC=${EO1_DTS_NO_EMMC:-0}" -e "EO1_DTS_NO_HDMI=${EO1_DTS_NO_HDMI:-0}" "$NAME" sh /build/finalize.sh
 
 docker cp "$NAME:/out/." "$OUT/"
 
@@ -65,13 +66,20 @@ docker run --rm --platform linux/amd64 -v "$OUT:/o" debian:bookworm bash -c '
 	apt-get update -qq >/dev/null && apt-get install -y -qq e2fsprogs >/dev/null
 	mkdir /r && tar -C /r -xpf /o/rootfs.tar
 	# docker export names entries without "./": remove container leftovers explicitly (/.dockerenv makes systemd
-	# think it runs in a container and skip udev)
-	rm -rf /r/.dockerenv /r/build /r/out /r/usr/local/lib/eo1/__pycache__
+	# think it runs in a container and skip udev), plus per-machine state and unused docs/boot copies
+	rm -rf /r/.dockerenv /r/build /r/out /r/usr/local/lib/eo1/__pycache__ \
+		/r/var/lib/systemd/random-seed /r/boot/vmlinuz-* /r/boot/initrd.img-* \
+		/r/usr/share/doc/* /r/usr/share/man/* /r/usr/share/info/*
+	: > /r/etc/machine-id
 	echo eo1 > /r/etc/hostname
 	printf "127.0.0.1\tlocalhost\n127.0.1.1\teo1\n" > /r/etc/hosts
 	: > /r/etc/resolv.conf
 	rm -f /o/rootfs.img
-	mkfs.ext4 -q -L eo1root -O ^metadata_csum_seed -E root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0 -d /r /o/rootfs.img 2600M
+	USED_MB=$(du -sm /r | cut -f1)
+	IMG_MB=$((USED_MB + 250))
+	[ "$IMG_MB" -lt 1200 ] && IMG_MB=1200
+	echo "rootfs content: ${USED_MB}M -> image: ${IMG_MB}M"
+	mkfs.ext4 -q -L eo1root -O ^metadata_csum_seed -E root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0 -d /r /o/rootfs.img "${IMG_MB}M"
 	e2fsck -fn /o/rootfs.img >/dev/null && echo "rootfs.img ok"
 	debugfs -R "stat /.dockerenv" /o/rootfs.img 2>&1 | grep -q "not found" && echo "no /.dockerenv in image"
 '

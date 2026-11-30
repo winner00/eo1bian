@@ -4,6 +4,9 @@
 # initramfs, fb0, systemd, agent, kiosk, NetworkManager, Wi-Fi association, DHCP, frame page, screenshot.
 # Read from the PC with debian/build/measure-boot.sh.
 STICK=/media/eo1usb
+if ! [ -e /run/eo1-trace-on ] && ! grep -qE '^(boottime|trace)=on$' /etc/eo1/eo1.conf 2>/dev/null; then
+	exit 0
+fi
 up() { cut -d' ' -f1 /proc/uptime; }
 page=""
 if [ -e /run/eo1-player-native ]; then

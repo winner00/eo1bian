@@ -39,11 +39,29 @@ def insert_props(src, pattern, props, start=0):
 
 def set_status(src, a, b, status):
     body = src[a:b]
-    if re.search(r'\n\s*status = "[^"]*";', body):
-        body = re.sub(r'(\n\s*)status = "[^"]*";', r'\1status = "%s";' % status, body, count=1)
-    else:
-        brace = body.index("{")
-        body = body[:brace + 1] + f'\n\t\tstatus = "{status}";' + body[brace + 1:]
+    brace = body.index("{")
+    depth = 0
+    top_spans = []
+    start = brace + 1
+    for i in range(brace + 1, len(body)):
+        ch = body[i]
+        if ch == "{":
+            if depth == 0:
+                top_spans.append((start, i))
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                start = i + 1
+    if depth == 0:
+        top_spans.append((start, len(body)))
+    for sa, sb in top_spans:
+        m = re.search(r'(\n\s*)status = "[^"]*";', body[sa:sb])
+        if m:
+            rep = '%sstatus = "%s";' % (m.group(1), status)
+            body = body[:sa + m.start()] + rep + body[sa + m.end():]
+            return src[:a] + body + src[b:]
+    body = body[:brace + 1] + f'\n\t\tstatus = "{status}";' + body[brace + 1:]
     return src[:a] + body + src[b:]
 
 
@@ -145,30 +163,36 @@ def main(inp, out):
     src = src[:a] + src[a:b + 1].replace('compatible = "isil,isl1208";', 'compatible = "microcrystal,rv4162";').replace(
         "reg = <0x6f>;", "reg = <0x68>;").replace("rtc@6f", "rtc@68") + src[b + 1:]
 
+    import os
+
     # 3e) eMMC on usdhc4 (Android: /dev/block/platform/sdhci-esdhc-imx.3). Nitrogen6x treats usdhc4 as a card slot
     # with a card-detect GPIO that the EO1 does not have, so Linux saw "no card" and never created mmcblk0.
     # Soldered eMMC: non-removable, 8 data lines (SD4_DATA4..7 on NANDF_D4..D7, ALT1).
-    a, b = find_node(src, r"mmc@219c000")
-    body = re.sub(r"\n\s*cd-gpios = <[^>]*>;", "", src[a:b])
-    body = body.replace("bus-width = <0x04>;", "bus-width = <0x08>;\n\t\t\t\tnon-removable;", 1)
-    assert body != src[a:b], "usdhc4 node unchanged"
-    src = src[:a] + body + src[b:]
-    a, b = find_node(src, r"usdhc4grp")
-    body = src[a:b].replace("0x328 0x710 0x00 0x01 0x00 0x17059",
-                            "0x328 0x710 0x00 0x01 0x00 0x17059 0x32c 0x714 0x00 0x01 0x00 0x17059 "
-                            "0x330 0x718 0x00 0x01 0x00 0x17059 0x334 0x71c 0x00 0x01 0x00 0x17059 "
-                            "0x338 0x720 0x00 0x01 0x00 0x17059", 1)
-    assert body != src[a:b], "usdhc4grp pins not found"
-    src = src[:a] + body + src[b:]
+    # Boards with a dead eMMC hang ~120 s timing out on mmcblk3 reads; EO1_DTS_NO_EMMC=1 switches usdhc4 off.
+    if os.environ.get("EO1_DTS_NO_EMMC") == "1":
+        a, b = find_node(src, r"mmc@219c000")
+        src = set_status(src, a, b, "disabled")
+    else:
+        a, b = find_node(src, r"mmc@219c000")
+        body = re.sub(r"\n\s*cd-gpios = <[^>]*>;", "", src[a:b])
+        body = body.replace("bus-width = <0x04>;", "bus-width = <0x08>;\n\t\t\t\tnon-removable;", 1)
+        assert body != src[a:b], "usdhc4 node unchanged"
+        src = src[:a] + body + src[b:]
+        a, b = find_node(src, r"usdhc4grp")
+        body = src[a:b].replace("0x328 0x710 0x00 0x01 0x00 0x17059",
+                                "0x328 0x710 0x00 0x01 0x00 0x17059 0x32c 0x714 0x00 0x01 0x00 0x17059 "
+                                "0x330 0x718 0x00 0x01 0x00 0x17059 0x334 0x71c 0x00 0x01 0x00 0x17059 "
+                                "0x338 0x720 0x00 0x01 0x00 0x17059", 1)
+        assert body != src[a:b], "usdhc4grp pins not found"
+        src = src[:a] + body + src[b:]
 
     # 3f) Hardware the Nitrogen6x has and the EO1 does not: switched off so Linux loads fewer drivers, udev has
     # fewer devices to settle and failing probes (SATA link, PCIe link training, HDMI, audio codec, touch
     # controllers, cameras, CAN, Ethernet PHY, second USB host) stop costing boot time. ecspi1 carries the SPI-NOR
     # with U-Boot: keeping Linux away from it is also a safety measure (never write that flash).
-    import os
     phantoms = [r"pcie@1ffc000", r"spi@2008000", r"ssi@2028000", r"asrc@2034000", r"can@2090000", r"usb@2184200",
-                r"ethernet@2188000", r"audmux@21d8000", r"sata@2200000", r"capture-subsystem", r"gpio-keys", r"sound",
-                r"touchscreen@4", r"touchscreen@38"]
+                r"ethernet@2188000", r"mmc@2198000", r"audmux@21d8000", r"sata@2200000", r"capture-subsystem",
+                r"gpio-keys", r"sound", r"touchscreen@4", r"touchscreen@38"]
     # the display pipeline's unused components (HDMI, parallel display): cage hung at start when they were
     # disabled (2 Nov 2026, cause not yet understood), so they stay unless EO1_DTS_NO_HDMI=1
     if os.environ.get("EO1_DTS_NO_HDMI") == "1":

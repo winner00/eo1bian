@@ -1,0 +1,117 @@
+name: Verify and Build USB Test Overlay
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (defaults to <version>-test.<sha>)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+      - "fix/**"
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tests, C builds, shellcheck, and JS
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ffmpeg openssl shellcheck device-tree-compiler u-boot-tools \
+            gcc pkg-config libdrm-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            python3-pil nodejs
+
+      - name: Run Python test suites
+        run: |
+          python3 -I build/test_ntfyremote.py
+          python3 -I build/test_reliability.py
+          python3 -I build/test_security_and_opt.py
+
+      - name: Compile C helpers and U-Boot script
+        run: |
+          GST=$(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0 libdrm)
+          DRM=$(pkg-config --cflags --libs libdrm)
+          gcc -Wall -Wextra -Werror -O2 -o /tmp/eo1-layers build/eo1-layers.c $GST
+          gcc -Wall -Wextra -Werror -O2 -o /tmp/eo1-video  build/eo1-video.c  $GST
+          gcc -Wall -Wextra -Werror -O2 -o /tmp/eo1-show   build/eo1-show.c   $DRM
+          gcc -Wall -Wextra -Werror -O2 -o /tmp/eo1-grab   build/eo1-grab.c   $DRM
+          gcc -Wall -Wextra -Werror -O2 -o /tmp/eo1-seed-credit build/eo1-seed-credit.c
+          mkimage -A arm -O linux -T script -C none -n "EO1 Debian USB" -d boot/boot.cmd /tmp/6x_bootscript >/dev/null
+
+      - name: Run shellcheck
+        run: |
+          shellcheck -S warning \
+            build/build.sh build/finalize.sh build/make-image.sh build/kernel-build.sh \
+            build/patch-assemble.sh build/make-test-patch.sh build/make-full-image.sh \
+            overlay/usr/local/bin/eo1-browser overlay/usr/local/bin/eo1-config \
+            overlay/usr/local/bin/eo1-wifi-fast overlay/usr/local/bin/eo1-ssh-keys \
+            overlay/usr/local/bin/eo1-boottime overlay/usr/local/bin/eo1-bootlog
+          shellcheck -s sh -S warning -e SC2154 overlay/etc/initramfs-tools/scripts/eo1usb
+
+      - name: Validate HTML embedded JavaScript syntax
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tempfile
+          for path in [
+              "overlay/usr/share/eo1/control.html",
+              "remote/index.html",
+              "overlay/usr/share/eo1/boot.html",
+              "overlay/usr/share/eo1/pc.html",
+              "overlay/usr/share/eo1/setup.html",
+          ]:
+              s = open(path, encoding="utf-8").read()
+              m = re.search(r"<script[^>]*>(.*?)</script>", s, re.S)
+              assert m, f"no script in {path}"
+              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                  tf.write(m.group(1))
+                  name = tf.name
+              r = subprocess.run(["node", "--check", name], capture_output=True, text=True)
+              if r.returncode != 0:
+                  raise SystemExit(f"JS syntax error in {path}:\n{r.stderr}")
+          print("All HTML JS syntax OK")
+          PY
+
+  build-test-overlay:
+    name: Build ARMv7 USB test overlay
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU for ARMv7 Docker builds
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Build USB test overlay
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            bash build/make-test-patch.sh "$INPUT_VERSION"
+          else
+            bash build/make-test-patch.sh
+          fi
+
+      - name: Upload USB test overlay artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eo1bian-test-overlay-${{ github.sha }}
+          path: |
+            out/test/eo1bian-test-overlay.zip
+            out/test/6x_bootscript
+            out/test/patches/20-custom.tar.gz
+            out/test/TEST-OVERLAY-README.txt
+            out/test/SHA256SUMS.txt
+          retention-days: 30

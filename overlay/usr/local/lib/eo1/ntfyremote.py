@@ -82,7 +82,60 @@ def keys(c):
     return hmac.new(k, b"eo1 enc", hashlib.sha256).digest(), hmac.new(k, b"eo1 mac", hashlib.sha256).digest()
 
 
+_LIBCRYPTO = None
+
+
+def _load_libcrypto():
+    global _LIBCRYPTO
+    if _LIBCRYPTO is not None:
+        return _LIBCRYPTO
+    import ctypes
+    import ctypes.util
+    for name in ("libcrypto.so.3", "libcrypto.so.1.1", ctypes.util.find_library("crypto")):
+        if not name:
+            continue
+        try:
+            lib = ctypes.CDLL(name)
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            lib.EVP_aes_256_ctr.restype = ctypes.c_void_p
+            lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                               ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_EncryptInit_ex.restype = ctypes.c_int
+            lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int),
+                                              ctypes.c_char_p, ctypes.c_int]
+            lib.EVP_EncryptUpdate.restype = ctypes.c_int
+            lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+            lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
+            _LIBCRYPTO = lib
+            return lib
+        except (OSError, AttributeError):
+            continue
+    _LIBCRYPTO = False
+    return False
+
+
 def _ctr(key, iv, data):
+    lib = _load_libcrypto()
+    if lib:
+        import ctypes
+        ctx = lib.EVP_CIPHER_CTX_new()
+        if not ctx:
+            raise RuntimeError("libcrypto: EVP_CIPHER_CTX_new failed")
+        try:
+            if lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_256_ctr(), None, key, iv) != 1:
+                raise RuntimeError("libcrypto: EVP_EncryptInit_ex failed")
+            out = ctypes.create_string_buffer(len(data) + 16)
+            outlen = ctypes.c_int(0)
+            if data and lib.EVP_EncryptUpdate(ctx, out, ctypes.byref(outlen), data, len(data)) != 1:
+                raise RuntimeError("libcrypto: EVP_EncryptUpdate failed")
+            finlen = ctypes.c_int(0)
+            tail = ctypes.c_char_p(ctypes.addressof(out) + outlen.value)
+            if lib.EVP_EncryptFinal_ex(ctx, tail, ctypes.byref(finlen)) != 1:
+                raise RuntimeError("libcrypto: EVP_EncryptFinal_ex failed")
+            return out.raw[:outlen.value + finlen.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
     r = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", key.hex(), "-iv", iv.hex()], input=data,
                        capture_output=True, timeout=20)
     if r.returncode:
@@ -134,10 +187,13 @@ def pair(server=None, token=None):
          "key": b64(secrets.token_bytes(32))}
     if token:
         c["token"] = token
-    with open(CONF + ".tmp", "w") as f:
+    tmp = CONF + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         json.dump(c, f)
-    os.chmod(CONF + ".tmp", 0o600)
-    os.replace(CONF + ".tmp", CONF)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, CONF)
     restart()
     return c
 

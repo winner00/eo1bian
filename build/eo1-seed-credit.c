@@ -14,9 +14,12 @@
 
 int main(int argc, char **argv)
 {
-	unsigned char buf[sizeof(struct rand_pool_info) + 512];
-	struct rand_pool_info *rpi = (struct rand_pool_info *)buf;
-	int fd, rfd, n;
+	struct {
+		struct rand_pool_info hdr;
+		unsigned char data[512];
+	} pool;
+	int fd, rfd;
+	ssize_t n;
 
 	if (argc != 2) {
 		fprintf(stderr, "usage: %s seedfile\n", argv[0]);
@@ -27,24 +30,25 @@ int main(int argc, char **argv)
 		perror(argv[1]);
 		return 1;
 	}
-	n = read(fd, rpi->buf, 512);
+	n = read(fd, pool.data, sizeof(pool.data));
 	close(fd);
 	if (n < 64) {
-		fprintf(stderr, "seed too short (%d bytes)\n", n);
+		fprintf(stderr, "seed too short (%zd bytes)\n", n);
 		return 1;
 	}
-	rpi->entropy_count = n * 8;
-	rpi->buf_size = n;
+	pool.hdr.entropy_count = (int)n * 8;
+	pool.hdr.buf_size = (int)n;
 	rfd = open("/dev/urandom", O_WRONLY);
 	if (rfd < 0) {
 		perror("/dev/urandom");
 		return 1;
 	}
-	if (ioctl(rfd, RNDADDENTROPY, rpi) < 0) {
+	if (ioctl(rfd, RNDADDENTROPY, &pool.hdr) < 0) {
 		perror("RNDADDENTROPY");
+		close(rfd);
 		return 1;
 	}
 	close(rfd);
-	printf("credited %d bytes of entropy\n", n);
+	printf("credited %zd bytes of entropy\n", n);
 	return 0;
 }

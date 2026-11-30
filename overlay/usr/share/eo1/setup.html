@@ -40,7 +40,8 @@
   </section>
 </main>
 <script>
-const T = new URLSearchParams(location.hash.slice(1)).get('token') || 'eo1';
+const hashToken = new URLSearchParams(location.hash.slice(1)).get('token');
+const T = hashToken || 'eo1';
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 async function call(c, p = {}) {
@@ -57,15 +58,28 @@ async function nets() {
   try {
     const j = await call('setupScan');
     const list = j.networks || [];
-    $('nets').innerHTML = list.length ? list.map(n => `<button class="net" data-ssid="${esc(n.ssid)}">` +
-      `<span>${esc(n.ssid)}</span><span class="muted">${n.security === 'open' ? '' : '🔒 '}${bars(n.signal || 0)}</span></button>`).join('')
-      : 'No networks yet - scanning again… You can also type the name below.';
-    if (!list.length && (nets.tries = (nets.tries || 0) + 1) < 20) setTimeout(nets, 4000);
-    document.querySelectorAll('.net').forEach(b => b.onclick = () => {
-      document.querySelectorAll('.net').forEach(x => x.classList.toggle('on', x === b));
-      $('ssid').value = b.dataset.ssid; $('psk').focus();
-    });
-  } catch (e) { $('nets').textContent = 'Type the network name below.'; }
+    if (list.length) {
+      $('nets').innerHTML = list.map(n => `<button class="net" data-ssid="${esc(n.ssid)}">` +
+        `<span>${esc(n.ssid)}</span><span class="muted">${n.security === 'open' ? '' : '🔒 '}${bars(n.signal || 0)}</span></button>`).join('');
+      document.querySelectorAll('.net').forEach(b => b.onclick = () => {
+        document.querySelectorAll('.net').forEach(x => x.classList.toggle('on', x === b));
+        $('ssid').value = b.dataset.ssid; $('psk').focus();
+      });
+    } else if ((nets.tries = (nets.tries || 0) + 1) < 3) {
+      $('nets').textContent = 'Looking for nearby networks…';
+      setTimeout(nets, 3000);
+    } else {
+      $('nets').textContent = 'No networks listed. Type your Wi-Fi name below.';
+    }
+  } catch (e) {
+    if (!hashToken && /token/i.test(e.message)) {
+      $('nets').textContent = 'This setup link is missing its access code. Scan the QR code shown on the EO1 screen.';
+      $('msg').className = 'bad';
+      $('msg').textContent = 'Missing access code in URL.';
+    } else {
+      $('nets').textContent = 'Type the network name below.';
+    }
+  }
 }
 async function go() {
   const ssid = $('ssid').value.trim(), psk = $('psk').value;

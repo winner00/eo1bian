@@ -2,12 +2,15 @@
 Description=EO1 native player (DRM + VPU: pictures with cross-fades, video; instead of cage + Chromium)
 # player=native in eo1.txt (default); eo1-config creates the flag. player=browser runs eo1-kiosk instead.
 ConditionPathExists=/run/eo1-player-native
+ConditionPathExists=!/run/eo1-nokiosk
 # a player that dies at once must keep retrying every 2 s - never give up and leave the panel frozen
 StartLimitIntervalSec=0
 # no network needed to start: it shows state/last.jpg at once and polls the server when Wi-Fi is up
 DefaultDependencies=no
 After=eo1-config.service local-fs.target
 Wants=eo1-config.service
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 # player-start picks player-layers.py (eo1-layers) or player.py (compositor=classic in eo1.txt)

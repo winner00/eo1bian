@@ -3,11 +3,19 @@
 # generating them every boot took 16 s of CPU and changed the frame's SSH identity each time).
 D=/media/eo1usb/state/ssh
 if ls "$D"/ssh_host_*_key >/dev/null 2>&1; then
+	umask 077
 	cp -f "$D"/ssh_host_* /etc/ssh/
 	chmod 600 /etc/ssh/ssh_host_*_key
 	chmod 644 /etc/ssh/ssh_host_*_key.pub
 else
 	ssh-keygen -A
-	mountpoint -q /media/eo1usb && eo1-stick-write sh -c "mkdir -p $D && cp -f /etc/ssh/ssh_host_* $D/"
+	mountpoint -q /media/eo1usb && eo1-stick-write sh -c '
+		mkdir -p "$1"
+		for k in /etc/ssh/ssh_host_*; do
+			[ -f "$k" ] || continue
+			b=$(basename "$k")
+			cp -f "$k" "$1/$b.tmp" && mv -f "$1/$b.tmp" "$1/$b"
+		done
+	' _ "$D"
 fi
 exit 0

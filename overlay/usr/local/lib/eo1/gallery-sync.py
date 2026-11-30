@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -43,6 +44,28 @@ STORE = ROOT + "/eo1-gallery"                    # the server's playlist (and th
 GIT_STORE = ROOT + "/eo1-github"                 # the GitHub gallery checkout (deploy key mode)
 ACTIVE = ROOT + "/active"                        # which of the two the player reads
 INDEX = os.path.join(STORE, ".index.json")       # local path -> version (sha256 or source URL) of what is here
+GIT_ENOSPC = "/run/eo1-git-enospc"               # remembers a remote SHA that failed with ENOSPC (stops 1-min wear loop)
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+SAFE_REL_RE = re.compile(r"^(img|vid)/[A-Za-z0-9._-]+$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def safe_branch(branch):
+    b = (branch or "eo1").strip()
+    if not BRANCH_RE.fullmatch(b) or ".." in b or b.endswith(("/", ".")):
+        raise RuntimeError("invalid github_branch")
+    return b
+
+
+def safe_store_path(rel):
+    """Ensure a relative path from a remote manifest stays strictly inside STORE/(img|vid)/."""
+    if not isinstance(rel, str) or not SAFE_REL_RE.fullmatch(rel) or ".." in rel:
+        raise RuntimeError("invalid gallery path: %r" % (rel,))
+    base = os.path.realpath(STORE)
+    dst = os.path.realpath(os.path.join(base, rel))
+    if not dst.startswith(base + os.sep):
+        raise RuntimeError("gallery path escapes store: %r" % (rel,))
+    return dst
 
 
 def log(*a):
@@ -69,19 +92,25 @@ def fetch(url, dst, headers, sha=None, fit=False):
     tmp = dst + ".part"
     h = hashlib.sha256()
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
-        while True:
-            b = r.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-            f.write(b)
-        f.flush()
-        os.fsync(f.fileno())
-    if sha and h.hexdigest() != sha:
-        os.remove(tmp)
-        raise RuntimeError("checksum mismatch")
-    os.replace(tmp, dst)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+                f.write(b)
+            f.flush()
+            os.fsync(f.fileno())
+        if sha and h.hexdigest() != sha:
+            raise RuntimeError("checksum mismatch")
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def fit_picture(data, dst):
@@ -104,11 +133,18 @@ def fit_picture(data, dst):
     if s < 1:
         im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
     tmp = dst + ".part"
-    with open(tmp, "wb") as f:
-        im.save(f, "JPEG", quality=92, subsampling=0, optimize=True)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as f:
+            im.save(f, "JPEG", quality=92, subsampling=0, optimize=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def get(url, headers, timeout=120, data=None, limit=None):
@@ -131,6 +167,13 @@ def fetch_fitted(url, dst, headers):
         try:
             fit_picture(get(url + "?size=" + size, headers, timeout=300, limit=30 << 20), dst)
             return
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (401, 404):
+                break
+        except (urllib.error.URLError, TimeoutError) as e:
+            last = e
+            break
         except Exception as e:  # noqa: BLE001 - try the smaller one
             last = e
     raise RuntimeError("could not read the picture: %s" % last)
@@ -138,27 +181,40 @@ def fetch_fitted(url, dst, headers):
 
 # ------------------------------------------------------------------ sources -> (manifest, {path: (url, version, size, sha)})
 def from_github(c):
-    repo, branch = c["github_repo"], c.get("github_branch") or "eo1"
+    repo, branch = c["github_repo"], safe_branch(c.get("github_branch"))
     token = open(TOKEN).read().strip()
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github.raw",
                "User-Agent": "eo1-gallery-sync", "X-GitHub-Api-Version": "2022-11-28"}
-    url = lambda p: "https://api.github.com/repos/%s/contents/%s?ref=%s" % (repo, p, branch)
+    url = lambda p: "https://api.github.com/repos/%s/contents/%s?ref=%s" % (repo, p, urllib.parse.quote(branch, safe=""))
     with urllib.request.urlopen(urllib.request.Request(url("manifest.json"), headers=headers), timeout=60) as r:
         manifest = json.loads(r.read())
     files = {}
+    valid_items = []
     for it in manifest.get("items", []):
+        ok = True
+        for k in ("file", "poster"):
+            if it.get(k):
+                if not isinstance(it[k], str) or not SAFE_REL_RE.fullmatch(it[k]) or ".." in it[k]:
+                    log("ignoring unsafe manifest path:", it[k])
+                    ok = False
+                    break
+        if not ok:
+            continue
+        valid_items.append(it)
         for k in ("file", "poster"):
             if it.get(k):
                 sha = it.get(k + "_sha256")
                 files[it[k]] = (url(it[k]), sha, it.get(k + "_size") or 0, sha)
+    manifest["items"] = valid_items
     return manifest, files, headers
 
 
 def immich_assets(base, headers, album):
     """All assets of one album: the search API, paged (current Immich), else the album's own list (older ones)."""
-    out, page = [], 1
+    out, page, seen_pages = [], 1, set()
     try:
-        while page:
+        while page and page not in seen_pages and len(seen_pages) < 500:
+            seen_pages.add(page)
             body = json.dumps({"albumIds": [album], "page": page, "size": 500, "withExif": True}).encode()
             r = json.loads(get(base + "/api/search/metadata", dict(headers, **{"Content-Type": "application/json"}),
                                data=body))
@@ -181,18 +237,22 @@ def from_immich(c):
         raise RuntimeError("no Immich album chosen")
     items, files, seen = [], {}, set()
     for album in albums:
+        if not SAFE_ID_RE.fullmatch(album):
+            raise RuntimeError("invalid Immich album id")
         info = json.loads(get(base + "/api/albums/%s?withoutAssets=true" % album, headers))
         name = (info.get("albumName") or "Immich").strip()
         for a in immich_assets(base, headers, album):
-            if a.get("type") != "IMAGE" or a.get("isTrashed") or a.get("id") in seen:
+            aid = a.get("id")
+            if a.get("type") != "IMAGE" or a.get("isTrashed") or not isinstance(aid, str) \
+                    or not SAFE_ID_RE.fullmatch(aid) or aid in seen:
                 continue                             # videos: later; an asset in two albums: once
-            seen.add(a["id"])
-            p = "img/im-%s.jpg" % a["id"]
+            seen.add(aid)
+            p = "img/im-%s.jpg" % aid
             # a new version only when the picture itself changed (checksum) or was edited (rotated: thumbhash)
             version = "%s|%s" % (a.get("checksum"), a.get("thumbhash"))
-            files[p] = (base + "/api/assets/%s/thumbnail" % a["id"], version, 0, None)
+            files[p] = (base + "/api/assets/%s/thumbnail" % aid, version, 0, None)
             exif = a.get("exifInfo") or {}
-            items.append({"id": "im-" + a["id"], "type": "image", "file": p, "album": name,
+            items.append({"id": "im-" + aid, "type": "image", "file": p, "album": name,
                           "title": (exif.get("description") or "").strip()[:120],
                           "taken": a.get("fileCreatedAt") or a.get("localDateTime") or ""})
     items.sort(key=lambda it: it["taken"])           # oldest first, as the album in Immich
@@ -252,22 +312,38 @@ def set_active(name):
     return old != name
 
 
+def _copy_secret(src, dst):
+    with open(src, "rb") as f:
+        data = f.read()
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def git_sync(c):
     """the GitHub gallery with git over SSH and the frame's deploy key; returns True when something changed"""
-    repo, branch = c["github_repo"], c.get("github_branch") or "eo1"
-    shutil.copyfile(DEPLOY_KEY, "/run/eo1-github-key")
-    os.chmod("/run/eo1-github-key", 0o600)
-    shutil.copyfile(KNOWN_HOSTS, "/run/eo1-github-known")
-    env = dict(os.environ, GIT_SSH_COMMAND="ssh -i /run/eo1-github-key -o IdentitiesOnly=yes -o BatchMode=yes "
-               "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=/run/eo1-github-known")
+    repo, branch = c["github_repo"], safe_branch(c.get("github_branch"))
+    key_tmp = "/run/eo1-github-key"
+    kh_tmp = "/run/eo1-github-known"
+    _copy_secret(DEPLOY_KEY, key_tmp)
+    try:
+        shutil.copyfile(KNOWN_HOSTS, kh_tmp)
+        env = dict(os.environ, GIT_SSH_COMMAND="ssh -i %s -o IdentitiesOnly=yes -o BatchMode=yes "
+                   "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s" % (key_tmp, kh_tmp))
 
-    def git(*a, check=True):
-        r = subprocess.run(["git", "-C", GIT_STORE] + list(a), capture_output=True, text=True, env=env, timeout=1800)
-        if check and r.returncode:
-            raise RuntimeError("git %s: %s" % (a[0], r.stderr.strip()[-300:]))
-        return r.stdout.strip()
+        def git(*a, check=True):
+            r = subprocess.run(["git", "-C", GIT_STORE] + list(a), capture_output=True, text=True, env=env, timeout=1800)
+            if check and r.returncode:
+                raise RuntimeError("git %s: %s" % (a[0], r.stderr.strip()[-300:]))
+            return r.stdout.strip()
 
-    return git_update(git, "git@github.com:%s.git" % repo, branch)
+        return git_update(git, "git@github.com:%s.git" % repo, branch)
+    finally:
+        for p in (key_tmp, kh_tmp):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 def git_leftovers():
@@ -292,6 +368,7 @@ def git_update(git, url, branch):
     """Bring the checkout to the branch's latest build; returns True when it changed. The gallery template makes a
     fresh commit for every build, so a change downloads the whole build again: the old objects are dropped
     BEFORE the download (the checkout the player shows stays), so the store peaks at two copies, not three."""
+    branch = safe_branch(branch)
     git_leftovers()                              # first: a stale config.lock stops even "git remote"
     if not os.path.isdir(os.path.join(GIT_STORE, ".git")):
         os.makedirs(GIT_STORE, exist_ok=True)
@@ -299,12 +376,21 @@ def git_update(git, url, branch):
         git("remote", "add", "origin", url)
     if git("config", "--get", "remote.origin.url", check=False) != url:   # only when it changed: checked every minute,
         git("remote", "set-url", "origin", url)                             # so a check without news writes nothing
-    remote = git("ls-remote", "origin", "refs/heads/" + branch).split()[:1]
+    remote = git("ls-remote", "origin", "--", "refs/heads/" + branch).split()[:1]
     if not remote:
         raise RuntimeError("no branch %s in the gallery repository (has its build run yet?)" % branch)
     old = git("rev-parse", "-q", "--verify", "HEAD", check=False)
     if remote[0] == old:
         return False
+    # avoid a 1-minute eMMC wear loop when the remote gallery is too large for the remaining space
+    free_now = shutil.disk_usage(GIT_STORE).free
+    try:
+        skip = json.load(open(GIT_ENOSPC))
+        if skip.get("sha") == remote[0] and free_now <= skip.get("free", 0) + (16 << 20):
+            log("gallery (github, git): skipping %s (still too large for %d MB free)" % (remote[0][:12], free_now >> 20))
+            return False
+    except (OSError, ValueError):
+        pass
     # the old build's objects out first: HEAD unborn, no index, no packs (the files on disk stay and keep playing)
     gd = os.path.join(GIT_STORE, ".git")
 
@@ -329,10 +415,20 @@ def git_update(git, url, branch):
     with open(os.path.join(gd, "HEAD"), "w") as f:
         f.write("ref: refs/heads/eo1-none" + chr(10))
     try:
-        git("fetch", "-q", "--depth", "1", "origin", branch)
-    except Exception:
+        git("fetch", "-q", "--depth", "1", "origin", "--", branch)
+    except Exception as e:
         git_leftovers()                          # never leave a half pack behind to fill the partition
+        if "No space left on device" in str(e) or shutil.disk_usage(GIT_STORE).free < (32 << 20):
+            try:
+                with open(GIT_ENOSPC, "w") as f:
+                    json.dump({"sha": remote[0], "free": shutil.disk_usage(GIT_STORE).free}, f)
+            except OSError:
+                pass
         raise
+    try:
+        os.remove(GIT_ENOSPC)
+    except OSError:
+        pass
     new = git("rev-parse", "FETCH_HEAD")
     git("-c", "advice.detachedHead=false", "checkout", "-q", "-f", "--detach", "FETCH_HEAD")
     git("clean", "-q", "-f", "-d")
@@ -342,11 +438,22 @@ def git_update(git, url, branch):
     return True
 
 
+def save_index(index):
+    with open(INDEX + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(index, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(INDEX + ".tmp", INDEX)
+
+
 def main():
     c = conf()
     # deploy key mode needs git; without it (or without the key) the API mode with a read token below
     immich = bool(c.get("immich_url") and c.get("immich_albums") and os.path.exists(IMMICH_KEY))
     if not immich and c.get("github_repo") and os.path.exists(DEPLOY_KEY) and shutil.which("git") and os.path.ismount(ROOT):
+        # free the old store BEFORE fetching if we are switching from eo1-gallery -> eo1-github
+        if os.path.exists(ACTIVE) and open(ACTIVE).read().strip() != "eo1-github":
+            shutil.rmtree(STORE, ignore_errors=True)
         try:
             changed = git_sync(c)
             changed = set_active("eo1-github") or changed
@@ -371,21 +478,30 @@ def main():
     except Exception as e:  # noqa: BLE001 - offline, wrong token, no build yet: keep what is here
         log("%s not available: %s" % (mode, e))
         return 1
+    # free the old git checkout BEFORE downloading new files if switching sources
+    if os.path.exists(ACTIVE) and open(ACTIVE).read().strip() != "eo1-gallery":
+        shutil.rmtree(GIT_STORE, ignore_errors=True)
     try:
         index = json.load(open(INDEX))
     except (OSError, ValueError):
         index = {}
-    changed = failed = 0
+    changed = failed = dirty = 0
     for p in list(index):                             # no longer in the source: delete
         if p not in files:
             try:
-                os.remove(os.path.join(STORE, p))
-            except OSError:
+                os.remove(safe_store_path(p))
+            except (OSError, RuntimeError):
                 pass
             index.pop(p)
             changed += 1
+            dirty += 1
     for p, (url, version, size, sha) in files.items():
-        dst = os.path.join(STORE, p)
+        try:
+            dst = safe_store_path(p)
+        except RuntimeError as e:
+            log("skipping unsafe path:", e)
+            failed += 1
+            continue
         if index.get(p) == version and os.path.exists(dst):
             continue
         if shutil.disk_usage(STORE).free - max(size, 5e6) < 20e6:
@@ -396,14 +512,16 @@ def main():
             fetch(url, dst, headers, sha, fit=mode == "immich")
             index[p] = version
             changed += 1
+            dirty += 1
             log("got", p, "%.1f MB" % (os.path.getsize(dst) / 1e6))
+            if dirty >= 10:                           # flush incrementally so interrupted large syncs resume
+                save_index(index)
+                dirty = 0
         except Exception as e:  # noqa: BLE001
             log("failed", p, e)
             failed += 1
-    if changed:
-        with open(INDEX + ".tmp", "w") as f:
-            json.dump(index, f)
-        os.replace(INDEX + ".tmp", INDEX)
+    if dirty:
+        save_index(index)
     # the local manifest lists only what is actually here
     manifest["items"] = [it for it in manifest.get("items", [])
                          if index.get(it.get("file")) and (not it.get("poster") or index.get(it["poster"]))]

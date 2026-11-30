@@ -1,5 +1,7 @@
 [Unit]
 Description=EO1: resolv.conf from the DHCP lease (networkd has no resolved here)
+DefaultDependencies=no
+Before=systemd-networkd.service
 
 [Path]
 # PathChanged only: DirectoryNotEmpty fired again after every run (the directory stays non-empty), the service
@@ -8,4 +10,4 @@ PathChanged=/run/systemd/netif/leases
 Unit=eo1-resolv.service
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target

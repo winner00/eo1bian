@@ -11,9 +11,10 @@ $S chmod 755 usr/local/bin/* usr/local/lib/eo1/*
 $S find etc -type f -exec chmod 644 {} +
 $S mkdir -p etc/systemd/system/multi-user.target.wants etc/systemd/system/sysinit.target.wants etc/systemd/system/timers.target.wants
 for u in eo1-buttons eo1-trial eo1-boottime eo1-netwatch eo1-wifi-fast; do $S ln -sf /etc/systemd/system/$u.service etc/systemd/system/multi-user.target.wants/$u.service; done
+$S ln -sf /etc/systemd/system/eo1-config.service etc/systemd/system/sysinit.target.wants/eo1-config.service
 $S ln -sf /etc/systemd/system/eo1-preload.service etc/systemd/system/sysinit.target.wants/eo1-preload.service
 $S ln -sf /etc/systemd/system/eo1-player.service etc/systemd/system/sysinit.target.wants/eo1-player.service
-$S ln -sf /etc/systemd/system/eo1-resolv.path etc/systemd/system/multi-user.target.wants/eo1-resolv.path
+$S ln -sf /etc/systemd/system/eo1-resolv.path etc/systemd/system/sysinit.target.wants/eo1-resolv.path
 $S ln -sf /lib/systemd/system/systemd-networkd.service etc/systemd/system/multi-user.target.wants/systemd-networkd.service
 $S ln -sf /lib/systemd/system/wpa_supplicant@.service etc/systemd/system/multi-user.target.wants/wpa_supplicant@wlan0.service
 $S rm -f etc/systemd/system/multi-user.target.wants/eo1-seed.service

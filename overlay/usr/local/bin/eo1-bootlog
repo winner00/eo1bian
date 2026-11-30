@@ -9,12 +9,20 @@ OUT=/run/eo1-boot-latest.txt
 	echo "=== uname";   uname -a
 	echo "=== cmdline"; cat /proc/cmdline
 	echo "=== ip";      ip -br addr; ip route
-	echo "=== nmcli";   nmcli -t general status 2>&1; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev 2>&1; nmcli -t -f SSID,SIGNAL dev wifi list 2>&1 | head -20
+	if [ -e /run/eo1-nm-on ]; then
+		echo "=== nmcli"; nmcli -t general status 2>&1; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev 2>&1; nmcli -t -f SSID,SIGNAL dev wifi list 2>&1 | head -20
+	else
+		echo "=== wifi";  wpa_cli -i wlan0 status 2>&1; networkctl status wlan0 --no-pager 2>&1
+	fi
 	echo "=== failed units"; systemctl --failed --no-pager 2>&1
-	echo "=== kiosk";   systemctl status eo1-kiosk --no-pager -n 30 2>&1
+	if [ -e /run/eo1-player-native ]; then
+		echo "=== player"; systemctl status eo1-player --no-pager -n 30 2>&1
+	else
+		echo "=== kiosk";  systemctl status eo1-kiosk --no-pager -n 30 2>&1
+	fi
 	echo "=== agent";   systemctl status eo1-agent --no-pager -n 10 2>&1
-	echo "=== drm";     ls -l /sys/class/drm 2>&1; for c in /sys/class/drm/card*-*; do echo "$c $(cat $c/status 2>/dev/null) $(head -1 $c/modes 2>/dev/null)"; done
-	echo "=== backlight"; for b in /sys/class/backlight/*; do echo "$b $(cat $b/brightness 2>/dev/null)/$(cat $b/max_brightness 2>/dev/null) bl_power=$(cat $b/bl_power 2>/dev/null)"; done
+	echo "=== drm";     ls -l /sys/class/drm 2>&1; for c in /sys/class/drm/card*-*; do echo "$c $(cat "$c/status" 2>/dev/null) $(head -1 "$c/modes" 2>/dev/null)"; done
+	echo "=== backlight"; for b in /sys/class/backlight/*; do echo "$b $(cat "$b/brightness" 2>/dev/null)/$(cat "$b/max_brightness" 2>/dev/null) bl_power=$(cat "$b/bl_power" 2>/dev/null)"; done
 	echo "=== input";   cat /proc/bus/input/devices 2>&1
 	echo "=== usb";     ls /sys/bus/usb/devices 2>&1
 	echo "=== mmc";     ls /sys/class/mmc_host 2>&1; cat /sys/bus/sdio/devices/*/uevent 2>/dev/null
@@ -24,4 +32,4 @@ OUT=/run/eo1-boot-latest.txt
 } > "$OUT.tmp" 2>&1
 mv "$OUT.tmp" "$OUT"
 # only the latest report is kept (dated copies filled the 20 MB boot partition on the eMMC); the previous one as .prev
-eo1-stick-write sh -c "[ -f $STICK/logs/boot-latest.txt ] && mv -f $STICK/logs/boot-latest.txt $STICK/logs/boot-prev.txt; cp -f $OUT $STICK/logs/boot-latest.txt"
+eo1-stick-write sh -c 'mkdir -p "$1/logs"; [ -f "$1/logs/boot-latest.txt" ] && mv -f "$1/logs/boot-latest.txt" "$1/logs/boot-prev.txt"; cp -f "$2" "$1/logs/boot-latest.txt.tmp" && mv -f "$1/logs/boot-latest.txt.tmp" "$1/logs/boot-latest.txt"' _ "$STICK" "$OUT"
