@@ -84,12 +84,16 @@ def display_settings():
 
 
 def fill(im, view, edges="blur"):
-    """Fit a picture into the panel (contain) and fill the free space: "blur" = the picture itself, enlarged,
-    blurred and dimmed behind it (like a TV's ambient mode), "mat" = a dark mat in the picture's own colour with
-    a margin all round (a passe-partout), "black" = plain black bars. A picture that already fills the panel
-    is only scaled. Cheap on the A9: the blur is done on a tiny copy and scaled up."""
+    """Fit a picture into the panel and handle aspect-ratio mismatch:
+      - "fill"  = cover / smart center crop (fills the entire screen with no bars)
+      - "blur"  = contain + enlarged blurred/dimmed backdrop
+      - "mat"   = contain + dark passe-partout mat in the picture's own colour
+      - "black" = contain + plain black bars
+    A picture that already fills the panel is only scaled. Cheap on the A9: the blur is done on a tiny copy."""
     from PIL import ImageEnhance, ImageFilter, ImageStat
     w, h = view
+    if edges == "fill":
+        return ImageOps.fit(im, view, method=Image.LANCZOS, centering=(0.5, 0.5))
     s = min(w / im.width, h / im.height)
     fw, fh = max(1, round(im.width * s)), max(1, round(im.height * s))
     if edges == "black" or (w - fw <= 4 and h - fh <= 4):
@@ -176,6 +180,106 @@ def caption(im, title, font_path=FONT):
     return out
 
 
+def _fit_text(text, font_path, big, small, max_w):
+    """Shrink font size via binary search down to `small`, then truncate with ellipsis if needed."""
+    from PIL import ImageFont
+    font = ImageFont.truetype(font_path, big)
+    size = big
+    if font.getlength(text) > max_w:
+        lo, hi = small, big
+        best_size, best_font = small, ImageFont.truetype(font_path, small)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = ImageFont.truetype(font_path, mid)
+            if cand.getlength(text) <= max_w:
+                best_size, best_font = mid, cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        size, font = best_size, best_font
+    while font.getlength(text) > max_w and len(text) > 4:
+        text = text.rstrip("…")[:-2].rstrip() + "…"
+    return text, font, size
+
+
+def placard(im, title, subtitle="", font_path=FONT):
+    """Understated museum-wall placard in the lower-left corner: translucent dark card with hairline border,
+    primary title line and optional muted subtitle (artist / year / album)."""
+    from PIL import ImageDraw
+    w, h = im.size
+    t1 = " ".join((title or "").split())
+    t2 = " ".join((subtitle or "").split())
+    if not t1:
+        return im
+    margin = max(36, w // 20)
+    pad_x, pad_y = max(24, w // 40), max(16, w // 60)
+    max_text_w = int(w * 0.60) - 2 * pad_x
+    try:
+        t1, f1, s1 = _fit_text(t1, font_path, max(22, w // 32), max(18, w // 50), max_text_w)
+        f2, s2 = None, 0
+        if t2:
+            t2, f2, s2 = _fit_text(t2, font_path, max(16, w // 48), max(14, w // 62), max_text_w)
+    except OSError:
+        return im
+    tw = max(int(f1.getlength(t1)), int(f2.getlength(t2)) if f2 else 0)
+    gap = max(8, s1 // 4) if f2 else 0
+    box_w = min(int(w * 0.64), tw + 2 * pad_x + 8)
+    box_h = pad_y * 2 + s1 + (gap + s2 if f2 else 0) + 6
+    x0, y0 = margin, h - margin - box_h
+    region = im.crop((x0, y0, x0 + box_w, y0 + box_h)).convert("RGBA")
+    card_img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(card_img)
+    d.rounded_rectangle((0, 0, box_w - 1, box_h - 1), radius=10, fill=(16, 15, 14, 185),
+                        outline=(255, 255, 255, 42), width=1)
+    # subtle warm accent bar on the left edge, like a gallery label
+    d.rounded_rectangle((10, pad_y, 13, box_h - pad_y), radius=2, fill=(240, 162, 74, 210))
+    tx = pad_x + 4
+    d.text((tx, pad_y + s1), t1, font=f1, fill=(246, 242, 236, 245), anchor="ls")
+    if f2:
+        d.text((tx, pad_y + s1 + gap + s2), t2, font=f2, fill=(186, 178, 168, 225), anchor="ls")
+    region.alpha_composite(card_img, (0, 0))
+    out = im.copy()
+    out.paste(region.convert("RGB"), (x0, y0))
+    return out
+
+
+def draw_clock(im, pos="top-right", fmt24=False, font_path=FONT, now=None):
+    """Minimal translucent corner clock (top-right or bottom-right) with soft shadow for legibility over bright art."""
+    if pos not in ("top-right", "bottom-right"):
+        return im
+    from PIL import ImageDraw, ImageFilter, ImageFont
+    w, h = im.size
+    lt = now if now is not None else time.localtime()
+    if fmt24:
+        text = "%02d:%02d" % (lt.tm_hour, lt.tm_min)
+    else:
+        hr = lt.tm_hour % 12 or 12
+        text = "%d:%02d" % (hr, lt.tm_min)
+    size = max(28, w // 24)                              # ~45 px on 1080 wide
+    try:
+        font = ImageFont.truetype(font_path, size)
+    except OSError:
+        return im
+    tw = int(font.getlength(text))
+    margin_x = max(36, w // 22)
+    margin_y = max(38, h // 42)
+    pad = max(14, size // 3)
+    rw, rh = tw + 2 * pad, size + 2 * pad + 8
+    rx = max(0, w - margin_x - tw - pad)
+    ry = margin_y - pad if pos == "top-right" else max(0, h - margin_y - size - pad - 4)
+    rx2, ry2 = min(w, rx + rw), min(h, ry + rh)
+    region = im.crop((rx, ry, rx2, ry2)).convert("RGBA")
+    glow = Image.new("RGBA", region.size, (0, 0, 0, 0))
+    tx, ty = pad, pad + size
+    ImageDraw.Draw(glow).text((tx, ty), text, font=font, fill=(0, 0, 0, 175), anchor="ls")
+    glow = glow.filter(ImageFilter.GaussianBlur(max(4, size // 8)))
+    region.alpha_composite(glow, (0, 0))
+    ImageDraw.Draw(region).text((tx, ty), text, font=font, fill=(255, 255, 255, 215), anchor="ls")
+    out = im.copy()
+    out.paste(region.convert("RGB"), (rx, ry))
+    return out
+
+
 def gallery_dir():
     try:
         name = open(os.path.join(GALLERY_ROOT, "active")).read().strip()
@@ -193,6 +297,7 @@ class Gallery:
         self.dir = gallery_dir()
         self.items, self.order, self.pos, self.started = [], [], 0, 0.0
         self.settings = {}
+        self._was_pinned = False
 
     def origin(self):
         return "the GitHub gallery" if "github" in self.dir else "the server's playlist"
@@ -217,7 +322,9 @@ class Gallery:
             try:
                 for e in json.load(open(upath, encoding="utf-8")):
                     self.items.append({"id": "up-" + e["id"], "type": "image", "title": e.get("title"),
-                                       "album": PHONE_ALBUM,
+                                       "artist": e.get("artist") or "",
+                                       "album": e.get("album") or PHONE_ALBUM,
+                                       "fit": e.get("fit") or "auto",
                                        "duration": d.get("settings", {}).get("image_duration", 60),
                                        "file": os.path.join(UPLOADS, e["id"] + ".jpg")})
             except (OSError, ValueError, KeyError):
@@ -288,8 +395,13 @@ class Gallery:
         if step:
             self.pos = (self.pos + step) % len(self.order)
             self.started = 0.0
-        iv = int(display_settings().get("interval") or 0)     # the control page's "each picture" time
-        keep = iv < 0                              # "keep this picture": it stays until next/prev or another choice
+        ds = display_settings()
+        iv = int(ds.get("interval") or 0)          # the control page's "each picture" time
+        pinned = bool(ds.get("pinned"))
+        if self._was_pinned and not pinned:        # unpinned: give the current artwork a fresh interval
+            self.started = now
+        self._was_pinned = pinned
+        keep = iv < 0 or pinned                    # "keep this picture" or pinned: stays until next/prev/unpin
         dur = lambda it: 3600 if keep else (iv or it.get("duration", 60))
         cur = byid[self.order[self.pos % len(self.order)]]
         if self.started and not keep and now - self.started >= dur(cur):
@@ -305,12 +417,16 @@ class Gallery:
         if not self.started:
             self.started = now
         f = lambda rel: "file://" + (rel if rel.startswith("/") else os.path.join(self.dir, rel))
-        item = {"id": "local-" + cur["id"], "type": cur["type"], "title": cur.get("title"), "url": f(cur["file"])}
+        item = {"id": "local-" + cur["id"], "type": cur["type"], "title": cur.get("title"),
+                "artist": cur.get("artist") or "", "album": cur.get("album") or "",
+                "fit": cur.get("fit") or "auto", "url": f(cur["file"])}
         if cur["type"] == "video":
             item["native"] = {"url": f(cur["file"]), "rotate": 90}
             item["poster"] = f(cur["poster"]) if cur.get("poster") else None
         nxt = byid[self.order[(self.pos + 1) % len(self.order)]]
-        return {"item": item, "transition": self.settings.get("transition", 3), "poll_ms": 5000,
+        tr = ds.get("transition")
+        trans = max(0.0, min(5.0, float(tr))) if tr is not None else self.settings.get("transition", 3)
+        return {"item": item, "transition": trans, "poll_ms": 5000,
                 "remaining_ms": int(max(0, dur(cur) - (now - self.started)) * 1000),
                 "next": {"type": nxt["type"], "url": f(nxt["file"])}, "blank": False}
 
@@ -553,14 +669,20 @@ class Panel:
         self.n = 0
         self.lock = threading.Lock()
 
-    def to_panel(self, im, title=None, font=FONT, edges="black"):
-        """A picture as the viewer sees it (fit contain, the free space filled per edges, optional title) -> raw
+    def to_panel(self, im, title=None, font=FONT, edges="black", subtitle="", title_style="caption",
+                 clock="off", clock24h=False, clock_font=None):
+        """A picture as the viewer sees it (framed per edges, optional title/placard and corner clock) -> raw
         panel frame orientation."""
         r = self.rotate
         view = (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
         im = fill(im.convert("RGB"), view, edges)
         if title:
-            im = caption(im, title, font)
+            if title_style == "placard":
+                im = placard(im, title, subtitle, font)
+            else:
+                im = caption(im, title, font)
+        if clock in ("top-right", "bottom-right"):
+            im = draw_clock(im, clock, clock24h, clock_font or font)
         return im.rotate((360 - r) % 360, expand=True) if r else im
 
     def _raw(self, im):
@@ -659,12 +781,30 @@ class Panel:
         return self._send("video", path, path, fade_s)
 
 
+def resolve_edges(ds, item=None):
+    """Resolve effective framing mode ("fill", "blur", "mat", "black") from global settings + per-item fit."""
+    global_edges = ds.get("edges", "blur")
+    if global_edges not in ("blur", "mat", "black", "fill"):
+        global_edges = "blur"
+    fit = "auto"
+    if item:
+        fit = item.get("fit") or "auto"
+        if fit == "auto":
+            fit = (ds.get("itemFit") or {}).get(item.get("id", ""), "auto")
+    if fit == "cover":
+        return "fill"
+    if fit == "contain":
+        return global_edges if global_edges != "fill" else "blur"
+    return global_edges
+
+
 class Player:
     def __init__(self):
         c = conf()
         self.base = c["server"].split("/frame")[0]
         self.panel = Panel(c.get("rotate", "270"))
         self.key = None
+        self._base_key = None              # item key without clock minute, to skip cross-fade on minute ticks
         self.paused = None                 # monotonic time the screen went off: slideshow waits until on again
         self.stopping = False
         self.last_status = {}
@@ -745,14 +885,36 @@ class Player:
         except OSError:
             pass
 
-    def image(self, data, title=None):
-        src = Image.open(io.BytesIO(data))
-        src.draft("RGB", (PANEL_H, PANEL_W))   # JPEG: decode at reduced scale when the file is larger (fast)
-        src = ImageOps.exif_transpose(src) or src
+    def image(self, data, title=None, item=None):
         ds = display_settings()
+        edges = resolve_edges(ds, item)
+        src = Image.open(io.BytesIO(data))
+        draft_box = (PANEL_W, PANEL_W) if edges == "fill" else (PANEL_H, PANEL_W)
+        src.draft("RGB", draft_box)            # JPEG: decode at reduced scale when larger (keep 1920px for Fill)
+        src = ImageOps.exif_transpose(src) or src
         if not ds.get("titles"):
             title = None
-        return self.panel.to_panel(src, title, title_font(ds.get("font"), title or ""), ds.get("edges", "blur"))
+        subtitle = ""
+        if title and item:
+            subtitle = (item.get("artist") or "").strip()
+            if not subtitle:
+                alb = (item.get("album") or "").strip()
+                if alb and alb != PHONE_ALBUM:
+                    subtitle = alb
+        font_key = ds.get("font")
+        tfont = title_font(font_key, (title or "") + subtitle)
+        cfont = title_font(font_key, "0123456789:")
+        return self.panel.to_panel(
+            src,
+            title=title,
+            font=tfont,
+            edges=edges,
+            subtitle=subtitle,
+            title_style=ds.get("titleStyle", "caption"),
+            clock=ds.get("clock", "off"),
+            clock24h=bool(ds.get("clock24h")),
+            clock_font=cfont,
+        )
 
     def video_file(self, url, keep_current=True):
         """The video in the RAM cache, downloaded if needed (one download at a time: a prefetch of the same
@@ -788,34 +950,46 @@ class Player:
 
     def apply(self, st):
         item = st.get("item") or {}
-        fade = float(st.get("transition") or 0)
+        ds = display_settings()
+        tr = ds.get("transition")
+        fade = max(0.0, min(5.0, float(tr))) if tr is not None else float(st.get("transition") or 0)
         if st.get("blank"):
             if self.key != "blank":
                 self.panel.show(self.black, min(fade, 1.0))
                 self.key = "blank"
+                self._base_key = None
                 self.status(showing="blank")
             return
         if not item:
             return
         native = (item.get("native") or {}).get("url")
         typ = item.get("type")
-        key = "%s|%s|%s" % (item.get("id"), item.get("url"), native)
+        is_video = typ in ("video", "gif") and bool(native)
+        base_key = "%s|%s|%s" % (item.get("id"), item.get("url"), native)
+        clk_pos = ds.get("clock", "off")
+        if not is_video and clk_pos in ("top-right", "bottom-right"):
+            key = base_key + "|clk:" + time.strftime("%H:%M")
+        else:
+            key = base_key
         if key == self.key:
             return
+        # Same artwork redrawn only because the clock ticked or display settings refreshed: swap cleanly (no dissolve)
+        if not is_video and base_key == self._base_key:
+            fade = 0.0
         try:
             showing = typ or "image"
-            if typ in ("video", "gif") and native:
+            if is_video:
                 log("video", item.get("id"), native)
                 ok = self.panel.video(self.video_file(native), fade)
                 if ok and item.get("poster"):        # its first frame into fb0 (see fb_write)
                     try:
-                        fb_write(self.image(self.fetch(item["poster"])))
+                        fb_write(self.image(self.fetch(item["poster"]), item=item))
                     except Exception:  # noqa: BLE001
                         pass
                 if not ok:
                     poster = item.get("poster")
                     log("video does not play, showing its poster", poster)
-                    if not poster or not self.panel.show(self.image(self.fetch(poster)), fade):
+                    if not poster or not self.panel.show(self.image(self.fetch(poster), item.get("title"), item=item), fade):
                         return
                     showing = "poster"
             else:
@@ -827,10 +1001,12 @@ class Player:
                     self.key = key       # not transcoded yet: tried again once the variant exists (key changes)
                     log("item", item.get("id"), "has no EO1 variant or poster yet")
                     return
-                log("image", item.get("id"), url)
-                if not self.panel.show(self.image(self.fetch(url), item.get("title")), fade):
+                if base_key != self._base_key:
+                    log("image", item.get("id"), url)
+                if not self.panel.show(self.image(self.fetch(url), item.get("title"), item=item), fade):
                     return
             self.key = key
+            self._base_key = base_key
             self.status(showing=showing, id=item.get("id"), url=item.get("url"), title=item.get("title"))
         except Exception as e:  # noqa: BLE001 - keep showing what is up, retry at the next poll
             log("could not show item", item.get("id"), e)
@@ -883,18 +1059,21 @@ class Player:
                     if self.key != msg[0]:
                         self.panel.show(self.panel.to_panel(msg[1]), 1.0)
                         self.key = msg[0]
+                        self._base_key = None
                         self.status(showing="setup")
                     notify("WATCHDOG=1")
                     self.wake.wait(5)
                     continue
                 if self.key and self.key.startswith(("setup|", "done|")):   # "welcome|" stays until there is art
                     self.key = None                    # back to the art
+                    self._base_key = None
                 if screen_off():                       # paused while the screen is off (the agent wakes us on a change)
                     if not self.paused:
                         self.paused = time.monotonic()
                         if (self.panel.current or ("",))[0] == "video":
                             self.panel.show(self.black, 0)   # no video decoding in the dark; it restarts when on
                             self.key = None
+                            self._base_key = None
                         self.status(**self.last_status)
                         log("screen off: slideshow paused")
                     notify("WATCHDOG=1")
@@ -920,6 +1099,10 @@ class Player:
                     rem = st.get("remaining_ms")
                     if rem is not None and rem + 300 < delay * 1000:
                         delay = max(1.0, (rem + 300) / 1000.0)
+                    if display_settings().get("clock", "off") in ("top-right", "bottom-right"):
+                        to_min = max(1.0, 60.25 - (time.time() % 60))
+                        if to_min < delay:
+                            delay = to_min
                 except Exception as e:  # noqa: BLE001 - server/Wi-Fi not there yet: keep the picture, retry
                     fails += 1
                     if fails == 3 and source == "auto" and gallery.load():

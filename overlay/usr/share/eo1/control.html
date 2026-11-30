@@ -81,6 +81,25 @@
                               border-radius: 50%; border: 3px solid rgba(255,255,255,.3); border-top-color: #fff;
                               animation: sheetspin .8s linear infinite; }
   @keyframes sheetspin { to { transform: rotate(360deg); } }
+  .row4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .row4 button { padding: 12px 6px; font-size: 14px; }
+  .dropzone { border: 2px dashed var(--line); border-radius: 14px; padding: 14px; display: grid; gap: 10px;
+              text-align: center; transition: border-color .15s, background .15s; }
+  .dropzone.over { border-color: var(--accent); background: rgba(240,162,74,.10); }
+  .prog { height: 6px; background: #2a231e; border-radius: 999px; overflow: hidden; display: none; }
+  .prog i { display: block; height: 100%; width: 0%; background: var(--accent); transition: width .2s; }
+  .thumb { cursor: pointer; }
+  .thumb .up-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 6px 5px; font-size: 11px;
+                   color: #fff; background: linear-gradient(transparent, rgba(0,0,0,.78)); border-radius: 0 0 8px 8px;
+                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+  #upmodal { position: fixed; inset: 0; background: rgba(0,0,0,.72); display: none; align-items: center;
+             justify-content: center; padding: 16px; z-index: 20; }
+  #upmodal.open { display: flex; }
+  .modal-box { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px;
+               width: 100%; max-width: 440px; max-height: 92vh; overflow-y: auto; display: grid; gap: 10px; }
+  .modal-head { display: grid; grid-template-columns: 76px 1fr; gap: 12px; align-items: center; }
+  .modal-head img { width: 76px; aspect-ratio: 9/16; object-fit: cover; border-radius: 8px; background: #000; }
+  button.danger { background: rgba(229,103,90,.16); border-color: var(--danger); color: var(--danger); }
 </style>
 </head>
 <body>
@@ -118,8 +137,9 @@
   </section>
 
   <section class="card">
-    <div class="row">
-      <button onclick="cmd('prev')">◀ Previous</button>
+    <div class="row4">
+      <button onclick="cmd('prev')">◀ Prev</button>
+      <button id="pinbtn" onclick="togglePin()">Hold</button>
       <button id="screenbtn" onclick="toggleScreen()">Screen</button>
       <button onclick="cmd('next')">Next ▶</button>
     </div>
@@ -191,6 +211,28 @@
     <div class="times" style="margin-top:10px">Off from <input type="time" id="off1" value="23:00" onchange="saveSchedule()"> to <input type="time" id="on1" value="07:00" onchange="saveSchedule()"></div>
     <div class="times" id="win2" style="margin-top:8px;display:none">and from <input type="time" id="off2" onchange="saveSchedule()"> to <input type="time" id="on2" onchange="saveSchedule()"> <button style="min-height:36px;padding:6px 10px" onclick="win2Open = false; $('off2').value = $('on2').value = ''; saveSchedule()">✕</button></div>
     <button id="addwin" style="margin-top:8px;min-height:40px;padding:8px 12px;font-weight:500" onclick="win2Open = true; $('win2').style.display = ''; this.style.display = 'none'">＋ Second time</button>
+    <label class="line" style="margin-top:6px"><span>Dark room sleep</span><span class="muted" id="darknote">light sensor</span></label>
+    <div class="switch">
+      <button id="dark-off" onclick="saveDarkSleep(false)">Off</button>
+      <button id="dark-on" onclick="saveDarkSleep(true)">On</button>
+    </div>
+    <div id="darkopts" style="display:none;gap:8px">
+      <div class="row2">
+        <select id="darklux" onchange="saveDarkSleep()">
+          <option value="1">≤ 1 lx (pitch dark)</option>
+          <option value="2">≤ 2 lx (dark room)</option>
+          <option value="5">≤ 5 lx (very dim)</option>
+          <option value="10">≤ 10 lx (dim)</option>
+        </select>
+        <select id="darkdelay" onchange="saveDarkSleep()">
+          <option value="60">After 1 min</option>
+          <option value="180">After 3 min</option>
+          <option value="300">After 5 min</option>
+          <option value="600">After 10 min</option>
+        </select>
+      </div>
+      <div class="muted">Sleeps when the room stays dark; wakes automatically when lights turn back on.</div>
+    </div>
   </section>
 
   <section class="card">
@@ -206,30 +248,58 @@
       <button id="shuf-off" onclick="cmd('shuffle', {value: 'off'})">In order</button>
       <button id="shuf-on" onclick="cmd('shuffle', {value: 'on'})">Shuffle</button>
     </div>
+    <label class="line"><span>Cross-fade</span><span class="muted">between pictures</span></label>
+    <div class="switch">
+      <button id="tr-0" onclick="cmd('transition', {value: '0'})">Instant</button>
+      <button id="tr-08" onclick="cmd('transition', {value: '0.8'})">Fast</button>
+      <button id="tr-15" onclick="cmd('transition', {value: '1.5'})">Smooth</button>
+      <button id="tr-3" onclick="cmd('transition', {value: '3'})">Gallery</button>
+    </div>
   </section>
 
   <section class="card">
-    <label class="line"><span>Titles</span><span class="muted">centred at the bottom, like a museum label</span></label>
+    <label class="line"><span>Titles &amp; overlay</span><span class="muted">optional label &amp; corner clock</span></label>
     <div class="switch">
       <button id="titles-off" onclick="cmd('titles', {value: 'off'})">Off</button>
       <button id="titles-on" onclick="cmd('titles', {value: 'on'})">On</button>
+    </div>
+    <div class="switch" id="stylerow">
+      <button id="style-caption" onclick="cmd('titles', {style: 'caption'})">Caption</button>
+      <button id="style-placard" onclick="cmd('titles', {style: 'placard'})">Museum placard</button>
     </div>
     <div class="switch" id="fontrow">
       <button id="font-sans" onclick="cmd('titles', {font: 'sans'})" style="font-family: 'EO Inter', system-ui, sans-serif">Modern</button>
       <button id="font-eo" onclick="cmd('titles', {font: 'eo'})" style="font-family: 'EO Jost', system-ui, sans-serif">EO style</button>
       <button id="font-serif" onclick="cmd('titles', {font: 'serif'})" style="font-family: 'EO Fraunces', Georgia, serif">Classic</button>
     </div>
-    <label class="line"><span>Around pictures</span><span class="muted">when a picture does not fill the screen</span></label>
+    <label class="line"><span>Clock</span><span class="muted">minimal corner time</span></label>
+    <div class="switch">
+      <button id="clock-off" onclick="cmd('titles', {clock: 'off'})">Off</button>
+      <button id="clock-top-right" onclick="cmd('titles', {clock: 'top-right'})">Top right</button>
+      <button id="clock-bottom-right" onclick="cmd('titles', {clock: 'bottom-right'})">Bottom right</button>
+    </div>
+    <div class="switch" id="clock24row" style="display:none">
+      <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
+      <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
+    </div>
+    <label class="line"><span>Framing</span><span class="muted">when a picture doesn't match 9:16</span></label>
     <div class="switch">
       <button id="edges-blur" onclick="cmd('titles', {edges: 'blur'})">Blur</button>
       <button id="edges-mat" onclick="cmd('titles', {edges: 'mat'})">Mat</button>
       <button id="edges-black" onclick="cmd('titles', {edges: 'black'})">Black</button>
+      <button id="edges-fill" onclick="cmd('titles', {edges: 'fill'})">Fill</button>
     </div>
   </section>
 
   <section class="card">
     <label class="line"><span>Your pictures on EO1</span><span class="muted" id="upcount"></span></label>
-    <label class="file">＋ Add pictures<input type="file" accept="image/*" multiple onchange="upload(this.files, this)"></label>
+    <input class="text-in" id="upalbum" list="albumdl" placeholder="Album (optional, default: Your pictures)" autocomplete="off">
+    <datalist id="albumdl"></datalist>
+    <div class="dropzone" id="dropzone">
+      <label class="file">＋ Add pictures<input type="file" id="upfile" accept="image/*,.heic,.heif" multiple onchange="upload(this.files, this)"></label>
+      <div class="muted" id="upstatus">Tap to choose or drag &amp; drop photos here (tap any thumbnail below to show or edit)</div>
+      <div class="prog" id="upprog"><i id="upbar"></i></div>
+    </div>
     <div class="grid" id="uploads"></div>
   </section>
 
@@ -308,6 +378,34 @@
   </section>
 </main>
 <div id="big" onclick="closeBig()"><img id="bigimg" alt=""><span>Tap to close</span></div>
+<div id="upmodal" onclick="if (event.target === this) closeUploadModal()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <img id="upmimg" alt="">
+      <div style="display:grid;gap:8px">
+        <button class="primary" onclick="showUploadNow()">Show on EO1 now</button>
+        <button onclick="closeUploadModal()">Close</button>
+      </div>
+    </div>
+    <label class="muted">Title</label>
+    <input class="text-in" id="upmtitle" maxlength="80" placeholder="Artwork title">
+    <label class="muted">Subtitle / Artist / Year (shown on Museum placard)</label>
+    <input class="text-in" id="upmartist" maxlength="80" placeholder="Optional">
+    <label class="muted">Album</label>
+    <input class="text-in" id="upmalbum" list="albumdl" maxlength="60" placeholder="Your pictures">
+    <label class="muted">Framing</label>
+    <div class="switch">
+      <button id="upmfit-auto" onclick="pickModalFit('auto')">Default</button>
+      <button id="upmfit-contain" onclick="pickModalFit('contain')">Fit</button>
+      <button id="upmfit-cover" onclick="pickModalFit('cover')">Fill (crop)</button>
+    </div>
+    <button class="primary" onclick="saveUploadModal()">Save changes</button>
+    <div class="row2">
+      <button id="upmhide" onclick="toggleUploadHide()">Hide</button>
+      <button class="danger" onclick="delUploadModal()">Delete</button>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 <script>
 // The frame's own control page (served by eo1-agent on port 2324). Works with mobile + frame on the same
@@ -618,6 +716,13 @@ function saveSchedule(enable) {
   if (enable) p.enabled = 'on';
   cmd('schedule', p);
 }
+function saveDarkSleep(enable) {
+  const p = {lux: $('darklux').value, delay: $('darkdelay').value};
+  if (enable !== undefined) p.enabled = enable ? 'on' : 'off';
+  cmd('darkSleep', p);
+}
+function togglePin() { cmd('pin', {value: 'toggle'}); }
+
 let editing = false;   // a time field or slider in use: do not overwrite it with the status
 document.addEventListener('focusin', e => { if (e.target.matches('input, select')) editing = true; });
 document.addEventListener('focusout', () => { editing = false; });
@@ -626,22 +731,128 @@ document.addEventListener('pointerdown', e => { if (e.target.matches('input[type
 document.addEventListener('pointerup', () => { setTimeout(() => { sliding = null; }, 500); }, true);
 document.addEventListener('pointercancel', () => { setTimeout(() => { sliding = null; }, 500); }, true);
 
+async function prepareUploadImage(file) {
+  // Pre-resize and convert WebP/PNG/AVIF/Safari-HEIC to JPEG in the browser for fast Wi-Fi upload.
+  // Keeps up to 2560px long / 1920px short edge so Fill (smart crop) stays sharp on 1080x1920.
+  try {
+    let bmp;
+    if (window.createImageBitmap) {
+      bmp = await createImageBitmap(file);
+    } else {
+      bmp = await new Promise((res, rej) => {
+        const img = new Image(), url = URL.createObjectURL(file);
+        img.onload = () => { URL.revokeObjectURL(url); res(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('decode')); };
+        img.src = url;
+      });
+    }
+    const w = bmp.width || bmp.naturalWidth, h = bmp.height || bmp.naturalHeight;
+    if (!w || !h) return file;
+    const s = Math.min(1, 2560 / Math.max(w, h), 1920 / Math.min(w, h));
+    const tw = Math.max(1, Math.round(w * s)), th = Math.max(1, Math.round(h * s));
+    const cv = document.createElement('canvas');
+    cv.width = tw; cv.height = th;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, tw, th);
+    ctx.drawImage(bmp, 0, 0, tw, th);
+    if (bmp.close) bmp.close();
+    const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
+    return blob && blob.size ? blob : file;
+  } catch (e) {
+    return file;
+  }
+}
+
 async function upload(files, input) {
-  const list = [...files];
+  const list = [...(files || [])].filter(f => f && f.size > 0);
+  if (!list.length) return;
   if (input) input.disabled = true;
-  let i = 0;
+  const alb = ($('upalbum').value || '').trim();
+  const prog = $('upprog'), bar = $('upbar'), stat = $('upstatus');
+  prog.style.display = 'block'; bar.style.width = '4%';
+  let i = 0, ok = 0;
   for (const f of list) {
     i++;
-    toast('Uploading ' + (list.length > 1 ? i + '/' + list.length + ': ' : '') + f.name + ' …', 120000);
+    stat.textContent = `Preparing ${i}/${list.length}: ${f.name}…`;
+    bar.style.width = Math.max(6, Math.round(((i - 0.6) / list.length) * 100)) + '%';
+    const body = await prepareUploadImage(f);
+    stat.textContent = `Uploading ${i}/${list.length}: ${f.name}…`;
+    bar.style.width = Math.max(10, Math.round(((i - 0.2) / list.length) * 100)) + '%';
     try {
-      const r = await fetch('/upload?' + new URLSearchParams({token: T, name: f.name}), {method: 'POST', body: f});
+      const qs = {token: T, name: f.name};
+      if (alb) qs.album = alb;
+      const r = await fetch('/upload?' + new URLSearchParams(qs), {method: 'POST', body});
       const j = await r.json();
-      toast(r.ok ? 'Added: ' + j.upload.title : j.statustext);
+      if (r.ok) ok++; else toast(j.statustext || 'Upload failed');
     } catch (e) { toast('No contact with the EO1. Is your phone on the same Wi-Fi?'); }
+    bar.style.width = Math.round((i / list.length) * 100) + '%';
   }
+  stat.textContent = ok === list.length
+    ? `Added ${ok} ${ok === 1 ? 'picture' : 'pictures'}` + (alb ? ` to "${alb}"` : '')
+    : `Added ${ok} of ${list.length} pictures`;
+  setTimeout(() => { prog.style.display = 'none'; bar.style.width = '0%'; }, 1600);
   if (input) { input.disabled = false; input.value = ''; }
   refresh(true);
 }
+
+// Drag & drop onto the upload dropzone
+const dz = $('dropzone');
+if (dz) {
+  ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('over'); }));
+  dz.addEventListener('drop', e => { if (e.dataTransfer && e.dataTransfer.files) upload(e.dataTransfer.files, $('upfile')); });
+}
+
+let modalUpId = null, modalFit = 'auto';
+function pickModalFit(ft) {
+  modalFit = ft;
+  for (const k of ['auto', 'contain', 'cover']) $('upmfit-' + k).classList.toggle('on', k === ft);
+}
+function openUploadModal(id) {
+  const u = (st.uploads || []).find(x => x.id === id);
+  if (!u) return;
+  modalUpId = id;
+  $('upmimg').src = '/?' + new URLSearchParams({cmd: 'uploadThumb', id, token: T});
+  $('upmtitle').value = u.title || '';
+  $('upmartist').value = u.artist || '';
+  $('upmalbum').value = u.album || '';
+  pickModalFit(u.fit || 'auto');
+  const isHid = (st.hidden || []).some(h => h.id === 'local-up-' + id);
+  $('upmhide').textContent = isHid ? 'Show again' : 'Hide';
+  $('upmodal').classList.add('open');
+}
+function closeUploadModal() { $('upmodal').classList.remove('open'); modalUpId = null; }
+async function showUploadNow() {
+  if (!modalUpId) return;
+  const id = modalUpId;
+  closeUploadModal();
+  await cmd('show', {id: 'local-up-' + id});
+}
+async function saveUploadModal() {
+  if (!modalUpId) return;
+  await cmd('updateUpload', {
+    id: modalUpId,
+    title: $('upmtitle').value,
+    artist: $('upmartist').value,
+    album: $('upmalbum').value,
+    fit: modalFit,
+  });
+  closeUploadModal();
+}
+async function toggleUploadHide() {
+  if (!modalUpId) return;
+  const full = 'local-up-' + modalUpId;
+  const isHid = (st.hidden || []).some(h => h.id === full);
+  await cmd(isHid ? 'unhide' : 'hide', {id: full});
+  closeUploadModal();
+}
+async function delUploadModal() {
+  if (!modalUpId || !confirm('Remove this picture from EO1?')) return;
+  const id = modalUpId;
+  closeUploadModal();
+  await cmd('deleteUpload', {id});
+}
+
 async function hideNow() {
   const s = st.showing || {};
   if (!String(s.id || '').startsWith('local-')) { toast('Only gallery pictures can be hidden here'); return; }
@@ -658,14 +869,20 @@ function render() {
   $('title').textContent = s.title || (s.showing === 'blank' ? 'Black screen' : '–');
   // a server is only mentioned when one is set up (eo1.txt server=); normally: the GitHub gallery or this EO1
   const im = st.immich || {};
-  $('source').textContent = im.url && im.albums ? 'Source: Immich' : !st.serverSet ? (st.githubRepo ? 'Source: GitHub gallery' : 'Source: this EO1')
-    : {github: 'Source: GitHub gallery', server: 'Source: server', auto: 'Source: server (gallery when it is away)'}[st.source] || '';
+  $('source').textContent = (st.pinned ? 'Holding · ' : '') + (im.url && im.albums ? 'Source: Immich' : !st.serverSet ? (st.githubRepo ? 'Source: GitHub gallery' : 'Source: this EO1')
+    : {github: 'Source: GitHub gallery', server: 'Source: server', auto: 'Source: server (gallery when it is away)'}[st.source] || '');
+  $('pinbtn').textContent = st.pinned ? 'Paused' : 'Hold';
+  $('pinbtn').classList.toggle('primary', !!st.pinned);
   $('screenbtn').textContent = st.screenOn ? 'Screen off' : 'Screen on';
   $('screenbtn').classList.toggle('primary', !st.screenOn);
   nightCap = st.nightCap || 255;
   if (document.activeElement !== $('br') && sliding !== $('br')) { $('br').value = st.wanted || st.brightness || 128; $('brv').textContent = brLabel($('br').value); }
   $('auto-on').classList.toggle('on', !!st.auto); $('auto-off').classList.toggle('on', !st.auto);
   $('autorange').style.display = st.auto ? 'grid' : 'none';
+  const ds = st.darkSleep || {};
+  $('dark-on').classList.toggle('on', !!ds.enabled); $('dark-off').classList.toggle('on', !ds.enabled);
+  $('darkopts').style.display = ds.enabled ? 'grid' : 'none';
+  $('darknote').textContent = ds.sleeping ? 'sleeping (dark room)' : (st.lux != null ? 'now ' + st.lux + ' lx' : 'light sensor');
   if (!editing && !sliding) {
     $('amin').value = st.autoMin ?? 2; $('amax').value = st.autoMax ?? 100; $('aoff').value = st.autoOffset ?? 0;
     for (const k of ['amin', 'amax', 'aoff']) $(k).dispatchEvent(new Event('input'));
@@ -675,28 +892,45 @@ function render() {
     $('off2').value = w[1] ? w[1].off : ''; $('on2').value = w[1] ? w[1].on : '';
     const show2 = !!(w[1] || win2Open);
     $('win2').style.display = show2 ? '' : 'none'; $('addwin').style.display = show2 ? 'none' : '';
+    if (ds.lux != null) $('darklux').value = String(Math.round(ds.lux));
+    if (ds.delay != null) $('darkdelay').value = String(ds.delay);
     $('interval').value = st.interval < 0 ? 'keep' : String(st.interval || 0);
     $('shuf-on').classList.toggle('on', st.shuffle !== false); $('shuf-off').classList.toggle('on', st.shuffle === false);
+  }
+  const tr = st.transition == null ? 3 : Number(st.transition);
+  for (const [id, v] of [['tr-0', 0], ['tr-08', 0.8], ['tr-15', 1.5], ['tr-3', 3]]) {
+    $(id).classList.toggle('on', Math.abs(tr - v) < 0.05);
   }
   $('brnote').textContent = (st.auto ? 'Follows the room light (' + (st.lux ?? '–') + ' lux). ' : '') +
     (st.nightCap < 255 ? 'Evening and night: never above ' + pct(st.nightCap) + ' (night limit in eo1.txt); higher settings look the same until morning.' : '');
   const ups = st.uploads || [];
   const hiddenIds = new Set((st.hidden || []).map(h => h.id));
   $('upcount').textContent = ups.length ? ups.length + (ups.length === 1 ? ' picture' : ' pictures') : '';
-  const uploadsKey = JSON.stringify([ups.map(u => u.id), [...hiddenIds]]);
+  const albNames = [...new Set((st.albums || []).map(a => a.key).filter(Boolean))];
+  $('albumdl').innerHTML = albNames.map(a => `<option value="${esc(a)}"></option>`).join('');
+  const uploadsKey = JSON.stringify([ups.map(u => [u.id, u.title, u.album, u.artist, u.fit]), [...hiddenIds]]);
   if (uploadsKey !== lastUploadsKey) {
     lastUploadsKey = uploadsKey;
     const tokQ = encodeURIComponent(T);
     $('uploads').innerHTML = ups.slice().reverse().map(u => {
-      const idQ = encodeURIComponent(u.id), idJs = esc(JSON.stringify(u.id)), hidJs = esc(JSON.stringify('local-up-' + u.id));
-      return hiddenIds.has('local-up-' + u.id)            // hidden from the slideshow: greyed out, tap to show it again
-        ? `<div class="thumb is-hidden" onclick='unhide(${hidJs})' title="Hidden - tap to show again"><img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt=""><span class="hidden-tag">hidden</span><button onclick='event.stopPropagation(); delUpload(${idJs})'>✕</button></div>`
-        : `<div class="thumb"><img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt=""><button onclick='delUpload(${idJs})'>✕</button></div>`;
+      const idQ = encodeURIComponent(u.id), idJs = esc(JSON.stringify(u.id));
+      const isHid = hiddenIds.has('local-up-' + u.id);
+      const cap = esc(u.title || '');
+      return `<div class="thumb${isHid ? ' is-hidden' : ''}" onclick='openUploadModal(${idJs})' title="${cap}">`
+        + `<img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt="">`
+        + (isHid ? '<span class="hidden-tag">hidden</span>' : `<span class="up-cap">${cap}</span>`)
+        + `<button onclick='event.stopPropagation(); delUpload(${idJs})'>✕</button></div>`;
     }).join('');
   }
   $('titles-on').classList.toggle('on', !!st.titles); $('titles-off').classList.toggle('on', !st.titles);
+  $('stylerow').style.opacity = st.titles ? 1 : .45;
   $('fontrow').style.opacity = st.titles ? 1 : .45;
-  for (const e of ['blur', 'mat', 'black']) $('edges-' + e).classList.toggle('on', (st.edges || 'blur') === e);
+  for (const s2 of ['caption', 'placard']) $('style-' + s2).classList.toggle('on', (st.titleStyle || 'caption') === s2);
+  const clk = st.clock || 'off';
+  for (const c2 of ['off', 'top-right', 'bottom-right']) $('clock-' + c2).classList.toggle('on', clk === c2);
+  $('clock24row').style.display = clk === 'off' ? 'none' : '';
+  $('c24-on').classList.toggle('on', !!st.clock24h); $('c24-off').classList.toggle('on', !st.clock24h);
+  for (const e of ['blur', 'mat', 'black', 'fill']) $('edges-' + e).classList.toggle('on', (st.edges || 'blur') === e);
   for (const f of ['sans', 'eo', 'serif']) $('font-' + f).classList.toggle('on', (st.titleFont || 'sans') === f);
   const hid = st.hidden || [];
   $('hidebtn').style.display = String((st.showing || {}).id || '').startsWith('local-') ? '' : 'none';
@@ -784,7 +1018,7 @@ function openBig() {
   bigTimer = setInterval(() => { const i = new Image(); i.onload = () => { $('bigimg').src = i.src; }; i.src = bigUrl(); }, 4000);
 }
 function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); bigTimer = null; }
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeBig(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeBig(); closeUploadModal(); } });
 function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
 // the phone knows the time even without internet: the frame takes it if it has none
 call('setTime', {value: Date.now(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone || ''}).catch(() => {});
