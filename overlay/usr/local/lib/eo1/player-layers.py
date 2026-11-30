@@ -120,14 +120,15 @@ def fill(im, view, edges="blur"):
 def caption(im, title, font_path=FONT):
     """The title centred at the bottom over a soft dark gradient (TV screensaver style, centred like a plaque), always
     on one line: the font shrinks until the title fits (down to a still readable size), and only a title too long
-    even then is shortened with an ellipsis. im is the picture as the viewer sees it (portrait); drawn before the
-    turn into the panel's orientation."""
+    even then is shortened with an ellipsis. im is the picture as the viewer sees it (portrait or landscape); drawn
+    before the turn into the panel's raw orientation."""
     from PIL import ImageDraw, ImageFont
     w, h = im.size
+    short = min(w, h)
     text = " ".join(title.split())
-    x = w // 17
+    x = max(48, w // 17)
     room = w - 2 * x
-    big, small = max(24, w // 27), max(18, w // 48)     # 40 px down to 22 px on the 1080 px wide panel view
+    big, small = max(24, short // 27), max(18, short // 48)   # 40 px down to 22 px in both 1080x1920 and 1920x1080
     try:
         font = ImageFont.truetype(font_path, big)
         size = big
@@ -148,8 +149,8 @@ def caption(im, title, font_path=FONT):
     while font.getlength(text) > room and len(text) > 4:
         text = text.rstrip("…")[:-2].rstrip() + "…"
     from PIL import ImageFilter, ImageStat
-    y = h - h // 22
-    band = h // 6
+    y = h - max(56, short // 18)
+    band = min(h, max(180, short // 4))
     y0 = h - band
     # how bright the picture is behind the text decides how strong the gradient gets: discreet on dark pictures,
     # firm enough on white ones that white text still reads
@@ -157,7 +158,7 @@ def caption(im, title, font_path=FONT):
     x = (w - tw) // 2                                # centred, like a plaque under a painting
     lum = ImageStat.Stat(im.crop((x, y - size - 10, min(w, x + tw + 10), min(h, y + 12))).convert("L")).mean[0]
     peak = int(120 + 110 * max(0.0, (lum - 90) / 165))          # 120 (dark) .. 230 (white) of 255
-    # composite only the bottom band (h // 6) in RGBA instead of converting the entire 1080x1920 image
+    # composite only the bottom band in RGBA instead of converting the entire frame
     strip = im.crop((0, y0, w, h)).convert("RGBA")
     shade = Image.new("L", (1, 256))
     for yy in range(256):                              # 0 at the top of the band, peak at the bottom
@@ -207,23 +208,25 @@ def placard(im, title, subtitle="", font_path=FONT):
     primary title line and optional muted subtitle (artist / year / album)."""
     from PIL import ImageDraw
     w, h = im.size
+    short = min(w, h)
     t1 = " ".join((title or "").split())
     t2 = " ".join((subtitle or "").split())
     if not t1:
         return im
-    margin = max(36, w // 20)
-    pad_x, pad_y = max(24, w // 40), max(16, w // 60)
-    max_text_w = int(w * 0.60) - 2 * pad_x
+    margin = max(36, short // 20)
+    pad_x, pad_y = max(24, short // 40), max(16, short // 60)
+    max_frac = 0.48 if w > h else 0.60
+    max_text_w = int(w * max_frac) - 2 * pad_x
     try:
-        t1, f1, s1 = _fit_text(t1, font_path, max(22, w // 32), max(18, w // 50), max_text_w)
+        t1, f1, s1 = _fit_text(t1, font_path, max(22, short // 32), max(18, short // 50), max_text_w)
         f2, s2 = None, 0
         if t2:
-            t2, f2, s2 = _fit_text(t2, font_path, max(16, w // 48), max(14, w // 62), max_text_w)
+            t2, f2, s2 = _fit_text(t2, font_path, max(16, short // 48), max(14, short // 62), max_text_w)
     except OSError:
         return im
     tw = max(int(f1.getlength(t1)), int(f2.getlength(t2)) if f2 else 0)
     gap = max(8, s1 // 4) if f2 else 0
-    box_w = min(int(w * 0.64), tw + 2 * pad_x + 8)
+    box_w = min(int(w * (max_frac + 0.04)), tw + 2 * pad_x + 8)
     box_h = pad_y * 2 + s1 + (gap + s2 if f2 else 0) + 6
     x0, y0 = margin, h - margin - box_h
     region = im.crop((x0, y0, x0 + box_w, y0 + box_h)).convert("RGBA")
@@ -249,20 +252,21 @@ def draw_clock(im, pos="top-right", fmt24=False, font_path=FONT, now=None):
         return im
     from PIL import ImageDraw, ImageFilter, ImageFont
     w, h = im.size
+    short = min(w, h)
     lt = now if now is not None else time.localtime()
     if fmt24:
         text = "%02d:%02d" % (lt.tm_hour, lt.tm_min)
     else:
         hr = lt.tm_hour % 12 or 12
         text = "%d:%02d" % (hr, lt.tm_min)
-    size = max(28, w // 24)                              # ~45 px on 1080 wide
+    size = max(28, short // 24)                              # ~45 px in both portrait and landscape
     try:
         font = ImageFont.truetype(font_path, size)
     except OSError:
         return im
     tw = int(font.getlength(text))
-    margin_x = max(36, w // 22)
-    margin_y = max(38, h // 42)
+    margin_x = max(36, short // 22)
+    margin_y = max(38, short // 24)
     pad = max(14, size // 3)
     rw, rh = tw + 2 * pad, size + 2 * pad + 8
     rx = max(0, w - margin_x - tw - pad)
@@ -435,17 +439,54 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def card(title, lines, qrs=()):
-    """A full-screen message picture (portrait 1080x1920): a title, lines of text, and QR codes with captions,
-    for the setup Wi-Fi, a fresh connection and an EO1 with nothing to show yet."""
+def card(title, lines, qrs=(), view=(1080, 1920)):
+    """A full-screen message picture (portrait 1080x1920 or landscape 1920x1080): a title, lines of text, and
+    QR codes with captions, for the setup Wi-Fi, a fresh connection and an EO1 with nothing to show yet."""
     from PIL import ImageDraw, ImageFont
     if "/usr/local/lib/eo1" not in sys.path:
         sys.path.insert(0, "/usr/local/lib/eo1")
     import qrcodegen
-    w, h = 1080, 1920
+    w, h = view
     im = Image.new("RGB", (w, h), (20, 17, 15))
     d = ImageDraw.Draw(im)
     font = lambda size: ImageFont.truetype(title_font("sans", ""), size)
+    if w > h:
+        # Landscape 1920x1080: title & text at top, QR code(s) laid out side-by-side below
+        y = 90
+        d.text((w // 2, y), title, font=font(56), fill=(243, 236, 228), anchor="ma")
+        y += 96
+        for ln in lines:
+            color = (168, 156, 144) if ln.startswith("(") else (240, 162, 74) if ln.startswith("!") else (243, 236, 228)
+            d.text((w // 2, y), ln.lstrip("!"), font=font(34), fill=color, anchor="ma")
+            y += 50
+        if qrs:
+            y = max(y + 36, 360)
+            cols = len(qrs)
+            col_w = w // cols
+            for idx, entry in enumerate(qrs):
+                text, cap, *above = entry
+                cx = col_w * idx + col_w // 2
+                cy = y
+                for ln in (above[0] if above else ()):
+                    d.text((cx, cy), ln, font=font(32), fill=(243, 236, 228), anchor="ma")
+                    cy += 46
+                if above:
+                    cy += 14
+                q = qrcodegen.QrCode.encode_text(text, qrcodegen.QrCode.Ecc.MEDIUM)
+                n = q.get_size()
+                scale = min(11, 320 // (n + 8))
+                side = (n + 8) * scale
+                x0 = cx - side // 2
+                d.rectangle((x0, cy, x0 + side, cy + side), fill=(255, 255, 255))
+                for yy in range(n):
+                    for xx in range(n):
+                        if q.get_module(xx, yy):
+                            d.rectangle((x0 + (xx + 4) * scale, cy + (yy + 4) * scale,
+                                         x0 + (xx + 5) * scale - 1, cy + (yy + 5) * scale - 1), fill=(0, 0, 0))
+                cy += side + 20
+                if cap:
+                    d.text((cx, cy), cap, font=font(28), fill=(240, 162, 74), anchor="ma")
+        return im
     y = 210
     d.text((w // 2, y), title, font=font(64), fill=(243, 236, 228), anchor="ma")
     y += 130
@@ -455,7 +496,7 @@ def card(title, lines, qrs=()):
         d.text((w // 2, y), ln.lstrip("!"), font=f, fill=color, anchor="ma")   # "!" = highlighted line
         y += 62
     y += 50
-    for text, caption, *above in qrs:            # optional third item: lines drawn right above this QR code
+    for text, cap, *above in qrs:            # optional third item: lines drawn right above this QR code
         for ln in (above[0] if above else ()):
             d.text((w // 2, y), ln, font=font(40), fill=(243, 236, 228), anchor="ma")
             y += 62
@@ -473,8 +514,8 @@ def card(title, lines, qrs=()):
                     d.rectangle((x0 + (xx + 4) * scale, y + (yy + 4) * scale,
                                  x0 + (xx + 5) * scale - 1, y + (yy + 5) * scale - 1), fill=(0, 0, 0))
         y += side + 24
-        if caption:
-            d.text((w // 2, y), caption, font=font(34), fill=(240, 162, 74), anchor="ma")
+        if cap:
+            d.text((w // 2, y), cap, font=font(34), fill=(240, 162, 74), anchor="ma")
             y += 50
         y += 40
     return im
@@ -483,14 +524,14 @@ def card(title, lines, qrs=()):
 _done_seen = {}
 
 
-def setup_message():
+def setup_message(view=(1080, 1920)):
     """What the screen should say instead of art: ("key", picture) or None."""
     try:
         st = json.load(open("/run/eo1-install.json"))
         if st.get("error"):
             return ("install|err", card("Not installed", ["Nothing was changed on the EO1's own memory", "beyond what the log shows.",
                                                           "", "The log is in logs/ on the USB stick.", "",
-                                                          st["error"][:60]]))
+                                                          st["error"][:60]], view=view))
         if st.get("done"):
             art = st.get("art")
             if art:                                # the rescued Electric Objects art: say where it is, plainly
@@ -501,11 +542,11 @@ def setup_message():
             else:
                 note = []
             return ("install|done", card("EO1bian is installed", ["", "1. Remove the USB stick", "2. Unplug the power",
-                                                                 "3. Plug the power back in", ""] + note))
+                                                                 "3. Plug the power back in", ""] + note, view=view))
         bar = "\u25a0" * st["step"] + "\u25a1" * (st["total"] - st["step"])
         return ("install|%s" % st["step"], card("Installing EO1bian", [st["text"], "", bar, "",
                                                                        "Keep the power and the stick in.",
-                                                                       "(about 10 minutes)"]))
+                                                                       "(about 10 minutes)"], view=view))
     except (OSError, ValueError, KeyError):
         pass
     try:
@@ -518,7 +559,7 @@ def setup_message():
                      [("WIFI:T:WPA;S:%s;P:%s;;" % (st["ssid"], st["code"]), "",
                        ["1. Join the Wi-Fi " + st["ssid"], "password " + st["code"]]),
                       (st["url"] + "#token=" + conf().get("token", "eo1"), "",
-                       ["2. Open the setup page", st["url"].replace("http://", "")])]))
+                       ["2. Open the setup page", st["url"].replace("http://", "")])], view=view))
     except (OSError, ValueError, KeyError):
         pass
     try:
@@ -535,61 +576,62 @@ def setup_message():
                                                  st["url"].replace("http://", "")]
                                          + ([] if st.get("title") else ["", "(mobile data can go back on now)"]),
                                          [(st["url"] + "#token=" + conf().get("token", "eo1"),
-                                           "scan to open the control page")]))
+                                           "scan to open the control page")], view=view))
         if not st.get("title") and not st.get("welcomeDone"):
             # after the first setup: the plain EO1bian picture until the owner does something on the control page
             # (agent end_welcome), also when there are pictures already (no QR code: the phone is there by now)
-            return ("welcome|%s" % at, welcome(""))
+            return ("welcome|%s" % at, welcome("", view=view))
     except (OSError, ValueError, KeyError):
         pass
     return None
 
 
-
-
 LOGO = "/usr/share/eo1/eo1bian-main.png"          # the EO1bian picture shown before there are any of yours
 
 
-def welcome(ip):
+def welcome(ip, view=(1080, 1920)):
     """Nothing to show yet (no gallery, no server): the EO1bian picture, and at the bottom how to add pictures
     (the control page's address and QR code on a soft dark band). Falls back to a plain card without the file."""
     url = "http://%s:2324/" % ip if ip else None
     try:
-        im = Image.open(LOGO).convert("RGB")
+        im = fill(Image.open(LOGO).convert("RGB"), view, edges="blur")
     except OSError:
         lines = ["Nothing to show yet.", "", "Add pictures from your phone", "on the EO1's control page."]
         return card("EO1 is ready", lines + ([""] + [url.replace("http://", "")] if url else []),
-                    [(url + "#token=" + conf().get("token", "eo1"), "scan to open the control page")] if url else [])
+                    [(url + "#token=" + conf().get("token", "eo1"), "scan to open the control page")] if url else [],
+                    view=view)
     if not url:
         return im
     from PIL import ImageDraw, ImageFont
     if "/usr/local/lib/eo1" not in sys.path:
         sys.path.insert(0, "/usr/local/lib/eo1")
     import qrcodegen
+    w, h = im.size
+    band_h = min(h, 460 if w > h else 560)
     band = Image.new("L", (1, 256))
     for yy in range(256):                                  # transparent at the top, ~80 % black at the bottom
         band.putpixel((0, yy), int(205 * (yy / 255) ** 1.3))
-    shade = Image.new("RGBA", (im.width, 560), (0, 0, 0, 0))
-    shade.putalpha(band.resize((im.width, 560)))
+    shade = Image.new("RGBA", (w, band_h), (0, 0, 0, 0))
+    shade.putalpha(band.resize((w, band_h)))
     im = im.convert("RGBA")
-    im.alpha_composite(shade, (0, im.height - 560))
+    im.alpha_composite(shade, (0, h - band_h))
     im = im.convert("RGB")
     d = ImageDraw.Draw(im)
     font = lambda size: ImageFont.truetype(title_font("sans", ""), size)
-    w = im.width
     q = qrcodegen.QrCode.encode_text(url + "#token=" + conf().get("token", "eo1"), qrcodegen.QrCode.Ecc.MEDIUM)
     n = q.get_size()
-    scale = 230 // (n + 6)
+    scale = (210 if w > h else 230) // (n + 6)
     side = (n + 6) * scale
-    x0, y0 = (w - side) // 2, 1560
+    x0 = (w - side) // 2
+    y0 = h - side - 96
     d.rounded_rectangle((x0, y0, x0 + side, y0 + side), radius=14, fill=(255, 255, 255))
     for yy in range(n):
         for xx in range(n):
             if q.get_module(xx, yy):
                 d.rectangle((x0 + (xx + 3) * scale, y0 + (yy + 3) * scale,
                              x0 + (xx + 4) * scale - 1, y0 + (yy + 4) * scale - 1), fill=(0, 0, 0))
-    d.text((w // 2, y0 - 34), "Add pictures from your phone", font=font(36), fill=(236, 232, 245), anchor="ms")
-    d.text((w // 2, y0 + side + 52), url.replace("http://", "").rstrip("/"), font=font(30), fill=(168, 164, 186), anchor="ms")
+    d.text((w // 2, y0 - 30), "Add pictures from your phone", font=font(34), fill=(236, 232, 245), anchor="ms")
+    d.text((w // 2, y0 + side + 48), url.replace("http://", "").rstrip("/"), font=font(28), fill=(168, 164, 186), anchor="ms")
     return im
 
 
@@ -669,11 +711,21 @@ class Panel:
         self.n = 0
         self.lock = threading.Lock()
 
+    def effective_rotate(self):
+        v = display_settings().get("rotate")
+        if v in (0, 90, 180, 270):
+            return int(v)
+        return self.rotate
+
+    def view_size(self):
+        r = self.effective_rotate()
+        return (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
+
     def to_panel(self, im, title=None, font=FONT, edges="black", subtitle="", title_style="caption",
                  clock="off", clock24h=False, clock_font=None):
         """A picture as the viewer sees it (framed per edges, optional title/placard and corner clock) -> raw
         panel frame orientation."""
-        r = self.rotate
+        r = self.effective_rotate()
         view = (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
         im = fill(im.convert("RGB"), view, edges)
         if title:
@@ -889,8 +941,7 @@ class Player:
         ds = display_settings()
         edges = resolve_edges(ds, item)
         src = Image.open(io.BytesIO(data))
-        draft_box = (PANEL_W, PANEL_W) if edges == "fill" else (PANEL_H, PANEL_W)
-        src.draft("RGB", draft_box)            # JPEG: decode at reduced scale when larger (keep 1920px for Fill)
+        src.draft("RGB", (PANEL_W, PANEL_W))   # keep up to 1920px in both portrait and landscape (and Fill crop)
         src = ImageOps.exif_transpose(src) or src
         if not ds.get("titles"):
             title = None
@@ -965,15 +1016,16 @@ class Player:
         native = (item.get("native") or {}).get("url")
         typ = item.get("type")
         is_video = typ in ("video", "gif") and bool(native)
+        rot = self.panel.effective_rotate()
         base_key = "%s|%s|%s" % (item.get("id"), item.get("url"), native)
         clk_pos = ds.get("clock", "off")
         if not is_video and clk_pos in ("top-right", "bottom-right"):
-            key = base_key + "|clk:" + time.strftime("%H:%M")
+            key = "%s|r:%d|clk:%s" % (base_key, rot, time.strftime("%H:%M"))
         else:
-            key = base_key
+            key = "%s|r:%d" % (base_key, rot)
         if key == self.key:
             return
-        # Same artwork redrawn only because the clock ticked or display settings refreshed: swap cleanly (no dissolve)
+        # Same artwork redrawn only because the clock ticked, rotation changed, or display settings refreshed
         if not is_video and base_key == self._base_key:
             fade = 0.0
         try:
@@ -1014,6 +1066,8 @@ class Player:
     def _poll_state(self, source, fails, gallery, last_probe):
         """Return (state, new_fails, new_last_probe). In source=auto, fall back to local gallery after 3 failures
         and probe the LAN server every 60 s to seamlessly resume once it comes back."""
+        vw, vh = self.panel.view_size() if getattr(self, "panel", None) else (PANEL_H, PANEL_W)
+        scr = "%dx%d" % (vw, vh)
         if source == "github":
             st = gallery.state()
             if st is None:
@@ -1024,7 +1078,7 @@ class Player:
             if now - last_probe >= 60.0:
                 last_probe = now
                 try:
-                    st = json.loads(self.get(self.base + "/api/frame/state?scr=1080x1920", timeout=5))
+                    st = json.loads(self.get(self.base + "/api/frame/state?scr=" + scr, timeout=5))
                     log("server is back")
                     return st, 0, last_probe
                 except Exception:  # noqa: BLE001 - still offline: stay on the local gallery
@@ -1033,7 +1087,7 @@ class Player:
             if st is None:
                 raise RuntimeError("no gallery on the frame yet")
             return st, fails, last_probe
-        st = json.loads(self.get(self.base + "/api/frame/state?scr=1080x1920", timeout=8))
+        st = json.loads(self.get(self.base + "/api/frame/state?scr=" + scr, timeout=8))
         return st, 0, last_probe
 
     def run(self):
@@ -1054,11 +1108,13 @@ class Player:
             while not self.stopping:
                 self.wake.clear()
                 delay = 10.0
-                msg = setup_message()                  # the setup Wi-Fi or a fresh connection: say so on the screen
+                view = self.panel.view_size()
+                msg = setup_message(view=view)         # the setup Wi-Fi or a fresh connection: say so on the screen
                 if msg:
-                    if self.key != msg[0]:
+                    mkey = "%s|r:%d" % (msg[0], self.panel.effective_rotate())
+                    if self.key != mkey:
                         self.panel.show(self.panel.to_panel(msg[1]), 1.0)
-                        self.key = msg[0]
+                        self.key = mkey
                         self._base_key = None
                         self.status(showing="setup")
                     notify("WATCHDOG=1")
@@ -1111,12 +1167,13 @@ class Player:
                     delay = 1.0 if uptime() < 90 or (fails >= 3 and gallery.items) else min(30.0, 2.0 * fails)
                     if fails in (1, 5) or fails % 30 == 0:
                         log("server not reachable:", e)
-                    if fails >= 6 and not gallery.items and uptime() > 60 and not (self.key or "").startswith("welcome"):
+                    wkey = "welcome|r:%d" % self.panel.effective_rotate()
+                    if fails >= 6 and not gallery.items and uptime() > 60 and self.key != wkey:
                         try:                           # nothing at all to show: how to get started
                             ip = subprocess.run(["sh", "-c", "ip -4 -o addr show wlan0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'"],
                                                 capture_output=True, text=True, timeout=5).stdout.strip()
-                            self.panel.show(self.panel.to_panel(welcome(ip)), 1.0)
-                            self.key = "welcome"
+                            self.panel.show(self.panel.to_panel(welcome(ip, view=view)), 1.0)
+                            self.key = wkey
                             self.status(showing="welcome")
                         except Exception as e2:  # noqa: BLE001
                             log("welcome card:", e2)

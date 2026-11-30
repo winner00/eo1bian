@@ -206,5 +206,50 @@ class DarkSleepStateMachineTests(unittest.TestCase):
         )
 
 
+class OrientationTests(unittest.TestCase):
+    def test_effective_rotate_prefers_settings_over_conf(self):
+        with mock.patch.object(agent_mod, "load_settings", return_value={"rotate": 0}):
+            self.assertEqual(agent_mod.effective_rotate({"rotate": "90"}), 0)
+        with mock.patch.object(agent_mod, "load_settings", return_value={"rotate": 180}):
+            self.assertEqual(agent_mod.effective_rotate({"rotate": "90"}), 180)
+        with mock.patch.object(agent_mod, "load_settings", return_value={}):
+            self.assertEqual(agent_mod.effective_rotate({"rotate": "270"}), 270)
+
+    def test_panel_to_panel_always_outputs_raw_1920x1080_in_all_orientations(self):
+        font_path = os.path.join(REPO, "overlay", "usr", "share", "fonts", "truetype", "eo1bian", "Inter-Medium.ttf")
+        im = Image.new("RGB", (1600, 900), (90, 130, 170))
+        panel = player_mod.Panel(90)
+        for rot, expected_view in ((0, (1920, 1080)), (180, (1920, 1080)), (90, (1080, 1920)), (270, (1080, 1920))):
+            with mock.patch.object(player_mod, "display_settings", return_value={"rotate": rot}):
+                self.assertEqual(panel.view_size(), expected_view)
+                raw = panel.to_panel(
+                    im,
+                    title="Landscape Mountain",
+                    font=font_path,
+                    edges="fill",
+                    subtitle="Utah · 2026",
+                    title_style="placard",
+                    clock="top-right",
+                    clock24h=False,
+                    clock_font=font_path,
+                )
+                self.assertEqual(raw.size, (1920, 1080))
+
+    def test_landscape_card_and_welcome_render_1920x1080(self):
+        c = player_mod.card(
+            "Set up this EO1",
+            ["!First turn off mobile data"],
+            [
+                ("WIFI:T:WPA;S:EO1;P:1234;;", "Wi-Fi", ["1. Join Wi-Fi"]),
+                ("http://10.42.0.1:2324/#token=abc", "Control", ["2. Open page"]),
+            ],
+            view=(1920, 1080),
+        )
+        self.assertEqual(c.size, (1920, 1080))
+        with mock.patch.object(player_mod, "LOGO", os.path.join(REPO, "overlay", "usr", "share", "eo1", "eo1bian-main.png")):
+            w = player_mod.welcome("192.168.1.50", view=(1920, 1080))
+            self.assertEqual(w.size, (1920, 1080))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
