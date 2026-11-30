@@ -642,6 +642,11 @@ def read_install():
         return None
 
 
+def emmc_installable():
+    """True when an internal eMMC target partition (Android DATA or existing eo1emmc) is present."""
+    return os.path.exists("/dev/disk/by-label/DATA") or os.path.exists("/dev/disk/by-label/eo1emmc")
+
+
 TS_DIR = "/media/eo1gallery/tailscale"           # remote access: Tailscale's state, and "enabled" when it is on
 _ts_cache = {"at": 0.0, "v": {"state": "off"}}
 
@@ -1275,6 +1280,12 @@ class H(BaseHTTPRequestHandler):
                 "uptime": round(float(open("/proc/uptime").read().split()[0])), "temp": cpu_temp(),
                 "setupAp": os.path.exists("/run/eo1-setup-ap.json"), "storage": gallery_space(),
                 "fromStick": "eo1root=" not in open("/proc/cmdline").read(),
+                "installPossible": (
+                    "eo1root=" not in open("/proc/cmdline").read()
+                    and emmc_installable()
+                    and not settings.get("hideInstall")
+                    and conf().get("hide_install", "").lower() not in ("1", "true", "yes", "on")
+                ),
                 "install": read_install(),
                 "hostname": socket.gethostname()})
         if cmd == "uploadThumb":                 # small preview for the control page
@@ -1441,11 +1452,23 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, "Automatic brightness %s (%s curve, %s lux now)" % (
                 "on" if AUTO["on"] else "off", AUTO["curve"], AUTO["lux"]))
         if cmd == "installEmmc":
-            # value=check: can EO1bian be installed here (running from the stick)? value=start&confirm=yes: install
+            # value=check: can EO1bian be installed here (running from the stick)?
+            # value=hide|show: hide or restore the install card on the control page
+            # value=start&confirm=yes: install
+            val = q.get("value", "check")
+            if val in ("hide", "show"):
+                with SETTINGS_LOCK:
+                    cur = load_settings()
+                    if val == "hide":
+                        cur["hideInstall"] = True
+                    else:
+                        cur.pop("hideInstall", None)
+                    save_settings(cur)
+                return self.reply(200, "Install card hidden" if val == "hide" else "Install card shown")
             from_stick = "eo1root=" not in open("/proc/cmdline").read()
-            emmc = os.path.exists("/dev/disk/by-label/DATA") or os.path.exists("/dev/disk/by-label/eo1emmc")
+            emmc = emmc_installable()
             android = os.path.exists("/dev/disk/by-label/DATA")
-            if q.get("value", "check") == "check":
+            if val == "check":
                 return self.reply(200, "Install", {"possible": from_stick and emmc, "fromStick": from_stick,
                                                    "android": android})
             if not (from_stick and emmc):

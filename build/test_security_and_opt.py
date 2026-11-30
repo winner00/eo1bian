@@ -202,6 +202,22 @@ class AgentAndPlayerOptimizationTests(unittest.TestCase):
         # bottom band should be darkened by the gradient scrim
         self.assertLess(out.getpixel((540, 1910))[0], 30)
 
+    def test_emmc_installable_requires_target_partition(self):
+        with mock.patch.object(agent_mod.os.path, "exists", return_value=False):
+            self.assertFalse(agent_mod.emmc_installable())
+        with mock.patch.object(
+            agent_mod.os.path,
+            "exists",
+            side_effect=lambda p: p == "/dev/disk/by-label/DATA",
+        ):
+            self.assertTrue(agent_mod.emmc_installable())
+        with mock.patch.object(
+            agent_mod.os.path,
+            "exists",
+            side_effect=lambda p: p == "/dev/disk/by-label/eo1emmc",
+        ):
+            self.assertTrue(agent_mod.emmc_installable())
+
 
 class DeviceTreeSetStatusTests(unittest.TestCase):
     def test_set_status_does_not_overwrite_child_status(self):

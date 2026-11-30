@@ -93,7 +93,10 @@
     <div class="muted">It cannot brick the EO1: the part that starts it is never written, and it always starts from a USB
       stick first, so this stick brings it back at any time. Android is kept on the EO1 (only its old data area is reused,
       like a factory reset), and your old Electric Objects art is copied to the stick first.</div>
-    <button id="instbtn" class="primary" onclick="installEmmc()">Install</button>
+    <div class="row">
+      <button id="instbtn" class="primary" onclick="installEmmc()">Install</button>
+      <button id="insthide" onclick="hideInstallCard()">Hide</button>
+    </div>
     <div id="instart" style="display:none;color:var(--accent);font-weight:600"></div>
   </section>
 
@@ -578,6 +581,10 @@ async function installEmmc() {
   try { const j = await call('installEmmc', {value: 'start', confirm: 'yes'}); toast(j.statustext); refresh(); }
   catch (e) { toast(e.message); }
 }
+async function hideInstallCard() {
+  try { const j = await call('installEmmc', {value: 'hide'}); toast(j.statustext); refresh(); }
+  catch (e) { toast(e.message); }
+}
 async function checkUpdate(quiet) {
   // quiet: the check when the page opens - only shows something when a new version is there
   const b = $('updbtn');
@@ -711,8 +718,10 @@ function render() {
   if (!$('imurl').value && document.activeElement !== $('imurl')) $('imurl').value = im.url || '';
   if (!$('ghrepo').value && document.activeElement !== $('ghrepo')) $('ghrepo').value = st.githubRepo || '';
   const inst = st.install;
-  $('installcard').style.display = st.fromStick || inst ? '' : 'none';
+  const canInstall = st.installPossible !== undefined ? st.installPossible : st.fromStick;
+  $('installcard').style.display = canInstall || inst ? '' : 'none';
   $('instbtn').disabled = !!(inst && (!inst.done || !inst.error));
+  $('insthide').style.display = inst ? 'none' : '';
   const art = inst && inst.done && !inst.error ? inst.art : null;
   $('instart').style.display = art != null ? '' : 'none';
   $('instart').textContent = art ? `Your ${art} Electric Objects artwork${art === 1 ? ' is' : 's are'} saved in eo-art/ on this USB stick. ` +
