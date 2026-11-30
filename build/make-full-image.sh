@@ -84,8 +84,10 @@ else
 			dpkg-deb -x "${PKG}"_*.deb /tmp/kcfg/x
 			cp /tmp/kcfg/x/boot/config-6.1.*-armmp /config-armmp
 			rm -rf /tmp/kcfg
-			# ensure both wl1271-nvs.bin and wl127x-nvs.bin exist for CONFIG_EXTRA_FIRMWARE
-			if [ ! -e /lib/firmware/ti-connectivity/wl1271-nvs.bin ] && [ -e /lib/firmware/ti-connectivity/wl127x-nvs.bin ]; then
+			# ensure both wl127x-nvs.bin and wl1271-nvs.bin exist for CONFIG_EXTRA_FIRMWARE
+			if [ ! -e /lib/firmware/ti-connectivity/wl127x-nvs.bin ] && [ -e /lib/firmware/ti-connectivity/wl1271-nvs.bin ]; then
+				cp /lib/firmware/ti-connectivity/wl1271-nvs.bin /lib/firmware/ti-connectivity/wl127x-nvs.bin
+			elif [ ! -e /lib/firmware/ti-connectivity/wl1271-nvs.bin ] && [ -e /lib/firmware/ti-connectivity/wl127x-nvs.bin ]; then
 				cp /lib/firmware/ti-connectivity/wl127x-nvs.bin /lib/firmware/ti-connectivity/wl1271-nvs.bin
 			fi
 EOF

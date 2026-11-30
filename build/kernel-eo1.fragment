@@ -121,7 +121,7 @@ CONFIG_WLCORE_SDIO=y
 CONFIG_CFG80211=y
 CONFIG_MAC80211=y
 CONFIG_CFG80211_DEFAULT_PS=n
-CONFIG_EXTRA_FIRMWARE="ti-connectivity/wl127x-fw-5-sr.bin ti-connectivity/wl1271-nvs.bin"
+CONFIG_EXTRA_FIRMWARE="ti-connectivity/wl127x-fw-5-sr.bin ti-connectivity/wl127x-nvs.bin"
 CONFIG_EXTRA_FIRMWARE_DIR="/lib/firmware"
 
 # --- the rest of the board

@@ -225,5 +225,26 @@ class DeviceTreeSetStatusTests(unittest.TestCase):
         self.assertIn('status = "disabled";', parent_prefix)
 
 
+class BuildConfigTests(unittest.TestCase):
+    def test_packages_include_gstreamer_runtime_for_native_player(self):
+        with open(os.path.join(REPO, "build", "packages.txt"), encoding="utf-8") as f:
+            pkgs = {line.strip() for line in f if line.strip()}
+        for required in (
+            "lz4",
+            "libgstreamer1.0-0",
+            "libgstreamer-plugins-base1.0-0",
+            "gstreamer1.0-plugins-base",
+            "libgudev-1.0-0",
+        ):
+            self.assertIn(required, pkgs)
+
+    def test_kernel_fragment_embeds_wl127x_nvs_and_rtc(self):
+        with open(os.path.join(REPO, "build", "kernel-eo1.fragment"), encoding="utf-8") as f:
+            frag = f.read()
+        self.assertIn("ti-connectivity/wl127x-nvs.bin", frag)
+        self.assertIn("CONFIG_RTC_DRV_M41T80=y", frag)
+        self.assertIn("CONFIG_RD_LZ4=y", frag)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
