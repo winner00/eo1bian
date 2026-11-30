@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Offline tests for EO1bian fork OTA guard, upload UX/albums/fit, pin/pause, transitions,
+museum placard + corner clock overlays, and APDS9300 dark-room auto-sleep.
+"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+import urllib.error
+from unittest import mock
+
+from PIL import Image
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_mod(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+agent_mod = load_mod("agent_feat", os.path.join(REPO, "overlay", "usr", "local", "lib", "eo1", "agent.py"))
+player_mod = load_mod("player_feat", os.path.join(REPO, "overlay", "usr", "local", "lib", "eo1", "player-layers.py"))
+update_mod = load_mod("update_feat", os.path.join(REPO, "overlay", "usr", "local", "bin", "eo1-update"))
+
+
+class OtaSafeguardTests(unittest.TestCase):
+    def test_update_repo_defaults_to_fork(self):
+        with open(os.path.join(REPO, "overlay", "usr", "share", "eo1", "update-repo"), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "winner00/eo1bian")
+
+    def test_update_channel_off_disables_checks(self):
+        with mock.patch.object(update_mod, "channel", return_value="off"):
+            st = update_mod.check()
+        self.assertFalse(st["available"])
+        self.assertEqual(st["latest"], "")
+        self.assertIn("disabled", st["notes"].lower())
+
+    def test_update_http_404_is_graceful(self):
+        err = urllib.error.HTTPError("https://api.github.com/repos/winner00/eo1bian/releases/latest", 404, "Not Found", {}, None)
+        with mock.patch.object(update_mod, "channel", return_value="winner00/eo1bian"), \
+             mock.patch.object(update_mod.urllib.request, "urlopen", side_effect=err):
+            st = update_mod.check()
+        self.assertFalse(st["available"])
+        self.assertIn("winner00/eo1bian", st["notes"])
+
+    def test_no_emmc_active_reads_dt_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "status")
+            with open(p, "wb") as f:
+                f.write(b"disabled\x00")
+            with mock.patch.object(update_mod, "EMMC_DT_STATUS", p):
+                self.assertTrue(update_mod.no_emmc_active())
+            with open(p, "wb") as f:
+                f.write(b"okay\x00")
+            with mock.patch.object(update_mod, "EMMC_DT_STATUS", p):
+                self.assertFalse(update_mod.no_emmc_active())
+
+
+class UploadAndAlbumTests(unittest.TestCase):
+    def test_save_upload_preserves_landscape_sharpness_and_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            ups = os.path.join(d, "uploads")
+            buf = io.BytesIO()
+            Image.new("RGB", (4000, 3000), (80, 120, 160)).save(buf, "JPEG")
+            raw = buf.getvalue()
+            fake_vfs = mock.Mock(f_bavail=50000, f_frsize=4096)
+            with mock.patch.object(agent_mod, "UPLOADS", ups), \
+                 mock.patch.object(agent_mod.os.path, "ismount", return_value=True), \
+                 mock.patch.object(agent_mod.os, "statvfs", return_value=fake_vfs):
+                entry = agent_mod.save_upload(raw, "moab_sunset.jpg", album="Travel", artist="Tylar 2026", fit="cover")
+                self.assertEqual(entry["title"], "moab sunset")
+                self.assertEqual(entry["album"], "Travel")
+                self.assertEqual(entry["artist"], "Tylar 2026")
+                self.assertEqual(entry["fit"], "cover")
+                with Image.open(os.path.join(ups, entry["id"] + ".jpg")) as saved:
+                    self.assertEqual(saved.size, (2560, 1920))
+
+                # albums_info picks up custom upload album as phone-sourced
+                with mock.patch.object(agent_mod, "HIDDEN", os.path.join(d, "hidden.json")), \
+                     mock.patch.object(agent_mod, "SETTINGS", os.path.join(d, "settings.json")):
+                    info = agent_mod.albums_info()
+                    albs = {a["key"]: a for a in info["albums"]}
+                    self.assertIn("Travel", albs)
+                    self.assertEqual(albs["Travel"]["source"], "phone")
+                    self.assertEqual(albs["Travel"]["count"], 1)
+
+
+class PlayerDisplayAndSlideshowTests(unittest.TestCase):
+    def test_fill_cover_crops_landscape_to_portrait_full_bleed(self):
+        im = Image.new("RGB", (2000, 1000), (200, 50, 50))
+        out = player_mod.fill(im, (1080, 1920), edges="fill")
+        self.assertEqual(out.size, (1080, 1920))
+        # top and bottom pixels should be red image content, not black/blurred bars
+        self.assertGreater(out.getpixel((540, 10))[0], 180)
+        self.assertGreater(out.getpixel((540, 1910))[0], 180)
+
+    def test_resolve_edges_per_item_override(self):
+        self.assertEqual(player_mod.resolve_edges({"edges": "blur"}, {"id": "a", "fit": "cover"}), "fill")
+        self.assertEqual(player_mod.resolve_edges({"edges": "fill"}, {"id": "a", "fit": "contain"}), "blur")
+        self.assertEqual(player_mod.resolve_edges({"edges": "mat"}, {"id": "a", "fit": "contain"}), "mat")
+        self.assertEqual(
+            player_mod.resolve_edges({"edges": "blur", "itemFit": {"local-1": "cover"}}, {"id": "local-1"}),
+            "fill",
+        )
+
+    def test_placard_and_clock_render_cleanly(self):
+        font_path = os.path.join(REPO, "overlay", "usr", "share", "fonts", "truetype", "eo1bian", "Inter-Medium.ttf")
+        im = Image.new("RGB", (1080, 1920), (220, 220, 220))
+        p = player_mod.placard(im, "Starry Night Over the Rhone", "Vincent van Gogh · 1888", font_path=font_path)
+        self.assertEqual(p.size, (1080, 1920))
+        # Lower-left placard should darken the light background, top-left untouched
+        self.assertEqual(p.getpixel((60, 60)), (220, 220, 220))
+        self.assertLess(p.getpixel((90, 1830))[0], 120)
+
+        t = time.struct_time((2026, 11, 30, 14, 5, 0, 0, 334, 0))
+        c1 = player_mod.draw_clock(im, pos="top-right", fmt24=False, font_path=font_path, now=t)
+        c2 = player_mod.draw_clock(im, pos="bottom-right", fmt24=True, font_path=font_path, now=t)
+        self.assertEqual(c1.size, (1080, 1920))
+        self.assertEqual(c2.size, (1080, 1920))
+        self.assertNotEqual(c1.tobytes(), im.tobytes())
+        self.assertNotEqual(c2.tobytes(), im.tobytes())
+
+    def test_gallery_pin_and_custom_transition(self):
+        with tempfile.TemporaryDirectory() as d:
+            ups = os.path.join(d, "uploads")
+            os.makedirs(ups)
+            idx = [
+                {"id": "1", "title": "First", "album": "Art", "artist": "A1", "fit": "cover", "added": 1},
+                {"id": "2", "title": "Second", "album": "Art", "added": 2},
+            ]
+            with open(os.path.join(ups, "index.json"), "w", encoding="utf-8") as f:
+                json.dump(idx, f)
+            settings_path = os.path.join(d, "settings.json")
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump({"interval": 10, "shuffle": False, "pinned": True, "transition": 0.8}, f)
+            with mock.patch.object(player_mod, "GALLERY_ROOT", d), \
+                 mock.patch.object(player_mod, "UPLOADS", ups), \
+                 mock.patch.object(player_mod, "SETTINGS", settings_path), \
+                 mock.patch.object(player_mod, "HIDDEN", os.path.join(d, "hidden.json")), \
+                 mock.patch.object(player_mod, "PLAYER_CMD", os.path.join(d, "cmd")):
+                g = player_mod.Gallery()
+                st1 = g.state()
+                self.assertEqual(st1["item"]["id"], "local-up-1")
+                self.assertEqual(st1["item"]["artist"], "A1")
+                self.assertEqual(st1["item"]["fit"], "cover")
+                self.assertAlmostEqual(st1["transition"], 0.8)
+                # Even well past interval (10s), pinned holds item 1
+                g.started -= 120
+                st2 = g.state()
+                self.assertEqual(st2["item"]["id"], "local-up-1")
+                # Unpinning resets started cleanly and later advances
+                with open(settings_path, "w", encoding="utf-8") as f:
+                    json.dump({"interval": 10, "shuffle": False, "pinned": False, "transition": 0}, f)
+                st3 = g.state()
+                self.assertEqual(st3["item"]["id"], "local-up-1")
+                self.assertEqual(st3["transition"], 0.0)
+                g.started -= 15
+                st4 = g.state()
+                self.assertEqual(st4["item"]["id"], "local-up-2")
+
+
+class DarkSleepStateMachineTests(unittest.TestCase):
+    def test_debounce_hysteresis_and_manual_respect(self):
+        cfg = {"enabled": True, "lux": 2.0, "delay": 60}
+        state = {"dark_since": None, "bright_since": None, "snooze_until": 0.0}
+        # Brief darkness (< 60 s) does not sleep
+        self.assertIsNone(agent_mod.dark_sleep_step(1.0, 100.0, True, False, False, False, cfg, state))
+        self.assertIsNone(agent_mod.dark_sleep_step(1.5, 150.0, True, False, False, False, cfg, state))
+        # Momentary light resets timer
+        self.assertIsNone(agent_mod.dark_sleep_step(5.0, 155.0, True, False, False, False, cfg, state))
+        self.assertIsNone(state["dark_since"])
+        # Continuous darkness >= 60 s triggers sleep
+        self.assertIsNone(agent_mod.dark_sleep_step(0.5, 200.0, True, False, False, False, cfg, state))
+        self.assertEqual(agent_mod.dark_sleep_step(0.5, 260.0, True, False, False, False, cfg, state), "sleep")
+
+        # While sleeping: lux=3.0 is below wake hysteresis (max(2*2, 2+2) = 4.0) -> stays asleep
+        self.assertIsNone(agent_mod.dark_sleep_step(3.0, 300.0, False, True, False, False, cfg, state))
+        self.assertIsNone(agent_mod.dark_sleep_step(3.0, 320.0, False, True, False, False, cfg, state))
+        # Lux >= 4.0 for 10 s wakes
+        self.assertIsNone(agent_mod.dark_sleep_step(6.0, 330.0, False, True, False, False, cfg, state))
+        self.assertEqual(agent_mod.dark_sleep_step(6.0, 340.0, False, True, False, False, cfg, state), "wake")
+
+        # Never wakes if manual_off or sched_off is active
+        self.assertIsNone(agent_mod.dark_sleep_step(20.0, 400.0, False, True, True, False, cfg, state))
+        self.assertIsNone(agent_mod.dark_sleep_step(20.0, 420.0, False, True, True, False, cfg, state))
+        self.assertIsNone(agent_mod.dark_sleep_step(20.0, 450.0, False, True, False, True, cfg, state))
+        self.assertIsNone(agent_mod.dark_sleep_step(20.0, 470.0, False, True, False, True, cfg, state))
+
+        # Snooze prevents immediate re-sleep after manual screen-on in a dim room
+        state["snooze_until"] = 600.0
+        self.assertIsNone(agent_mod.dark_sleep_step(0.0, 500.0, True, False, False, False, cfg, state))
+        self.assertIsNone(agent_mod.dark_sleep_step(0.0, 599.0, True, False, False, False, cfg, state))
+
+        # Disabling darkSleep while dark-sleeping wakes the screen
+        self.assertEqual(
+            agent_mod.dark_sleep_step(0.0, 700.0, False, True, False, False, {"enabled": False}, state),
+            "wake",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -254,9 +254,82 @@ def auto_curve(lux, mode):
     return 9 if i == 8 else i                     # the EO firmware skipped 8 (flicker)
 
 
+DARK_SLEEP = "/run/eo1-dark-sleep"              # exists while the screen was put to sleep by dark-room detection
+DARK_CFG = {"enabled": False, "lux": 2.0, "delay": 180}
+_saved_dark = load_settings().get("darkSleep")
+if isinstance(_saved_dark, dict):
+    if "enabled" in _saved_dark:
+        DARK_CFG["enabled"] = bool(_saved_dark["enabled"])
+    if isinstance(_saved_dark.get("lux"), (int, float)) and not isinstance(_saved_dark.get("lux"), bool):
+        DARK_CFG["lux"] = max(0.5, min(20.0, float(_saved_dark["lux"])))
+    if isinstance(_saved_dark.get("delay"), (int, float)) and not isinstance(_saved_dark.get("delay"), bool):
+        DARK_CFG["delay"] = max(30, min(1800, int(_saved_dark["delay"])))
+DARK_STATE = {"dark_since": None, "bright_since": None, "snooze_until": 0.0}
+DARK_WAKE_DELAY = 10.0                          # seconds of steady light before waking from dark-sleep
+
+
+def dark_sleep_step(lux, now, screen_on, sleeping, manual_off, sched_off, cfg, state):
+    """Pure state step for dark-room auto-sleep. Returns 'sleep', 'wake', or None."""
+    if not cfg.get("enabled"):
+        state["dark_since"] = None
+        state["bright_since"] = None
+        if sleeping and not screen_on and not manual_off and not sched_off:
+            return "wake"
+        return None
+    if lux is None:
+        return None
+    thresh = float(cfg.get("lux", 2.0))
+    delay = float(cfg.get("delay", 180))
+    wake_thresh = max(thresh * 2.0, thresh + 2.0)
+    if screen_on:
+        state["bright_since"] = None
+        if now < state.get("snooze_until", 0.0):
+            state["dark_since"] = None
+            return None
+        if lux <= thresh:
+            if state["dark_since"] is None:
+                state["dark_since"] = now
+            elif now - state["dark_since"] >= delay:
+                state["dark_since"] = None
+                return "sleep"
+        else:
+            state["dark_since"] = None
+        return None
+    # Screen is currently off: only auto-wake if dark-sleep turned it off (never override manual off or schedule)
+    state["dark_since"] = None
+    if not sleeping or manual_off or sched_off:
+        state["bright_since"] = None
+        return None
+    if lux >= wake_thresh:
+        if state["bright_since"] is None:
+            state["bright_since"] = now
+        elif now - state["bright_since"] >= DARK_WAKE_DELAY:
+            state["bright_since"] = None
+            return "wake"
+    else:
+        state["bright_since"] = None
+    return None
+
+
+def _in_schedule_off():
+    if time.localtime().tm_year < 2025:
+        return False
+    try:
+        sch = load_settings().get("schedule", {})
+        if not sch.get("enabled"):
+            return False
+        t = time.localtime()
+        now_min = t.tm_hour * 60 + t.tm_min
+        return any(in_window(now_min, w) for w in sch.get("windows", []))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def auto_thread():
-    """Every half second: lux -> target level; the backlight ramps one step per 55 ms like the original."""
+    """Every half second: lux -> target level + dark-room auto-sleep; backlight ramps one step per 55 ms."""
     sensor, target, cur = None, None, None
+    last_sched_check = 0.0
+    sched_off = False
     while True:
         try:
             if sensor is None:
@@ -268,6 +341,30 @@ def auto_thread():
             sensor = None
             time.sleep(10)
             continue
+        now_m = time.monotonic()
+        sleeping = os.path.exists(DARK_SLEEP)
+        if (DARK_CFG["enabled"] or sleeping) and now_m - last_sched_check >= 15.0:
+            last_sched_check = now_m
+            sched_off = _in_schedule_off()
+        action = dark_sleep_step(
+            AUTO["lux"], now_m, screen_is_on(), sleeping,
+            os.path.exists(MANUAL_OFF), sched_off, DARK_CFG, DARK_STATE,
+        )
+        if action == "sleep":
+            try:
+                open(DARK_SLEEP, "w").close()
+            except OSError:
+                pass
+            screen(False)
+            target, cur = None, None
+            time.sleep(0.5)
+            continue
+        if action == "wake":
+            try:
+                os.unlink(DARK_SLEEP)
+            except OSError:
+                pass
+            screen(True)
         if not AUTO["on"] or not screen_is_on():
             target, cur = None, None
             time.sleep(0.5)
@@ -428,22 +525,33 @@ def uploads_save(items):
     os.replace(tmp, os.path.join(UPLOADS, "index.json"))
 
 
-def save_upload(data, name):
-    """A picture from the phone -> fitted to the portrait panel (1080x1920, like the server), stored on the
-    gallery partition (written once). Returns the new entry."""
-    from PIL import Image, ImageOps
+def _clean_text(s, limit=80):
+    return " ".join(str(s or "").split())[:limit]
+
+
+def _clean_fit(v):
+    return v if v in ("auto", "contain", "cover") else "auto"
+
+
+def save_upload(data, name, album="", artist="", fit="auto", title=""):
+    """A picture from the phone -> sized cleanly for both Fit and Fill (up to 2560x1920), stored on the
+    gallery partition. Returns the new entry."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
     if not os.path.ismount("/media/eo1gallery"):
         raise RuntimeError("the gallery storage is not mounted")
     if os.statvfs("/media/eo1gallery").f_bavail * os.statvfs("/media/eo1gallery").f_frsize < 10 * 1024 * 1024:
         raise RuntimeError("not enough free space on gallery storage")
     os.makedirs(UPLOADS, exist_ok=True)
-    uid = "%d" % int(time.time() * 1000)
-    path = os.path.join(UPLOADS, uid + ".jpg")
-    tmp = path + ".tmp"
     with UPLOAD_DECODE_LOCK:
-        im = Image.open(io.BytesIO(data))
+        try:
+            im = Image.open(io.BytesIO(data))
+        except UnidentifiedImageError as ex:
+            ext = os.path.splitext(name or "")[1].lower()
+            if ext in (".heic", ".heif"):
+                raise RuntimeError("HEIC image could not be decoded on the EO1 — try uploading from Safari or as JPEG") from ex
+            raise
         if im.format == "JPEG":
-            im.draft("RGB", (1080 * 2, 1920 * 2))
+            im.draft("RGB", (2560 * 2, 2560 * 2))
         im = ImageOps.exif_transpose(im) or im
         if im.mode in ("RGBA", "LA", "P"):
             im = im.convert("RGBA")
@@ -452,26 +560,42 @@ def save_upload(data, name):
             im = bg
         im = im.convert("RGB")
         w, h = im.size
-        s = min(1080 / w, 1920 / h)
+        s = min(2560 / max(w, h), 1920 / min(w, h))
         if s < 1:
             im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
-        try:
-            im.save(tmp, "JPEG", quality=92, subsampling=0, optimize=True)
-            with open(tmp, "rb") as f:
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except Exception:
+        with UPLOADS_LOCK:
+            uid = "%d" % int(time.time() * 1000)
+            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")):
+                uid = "%d" % (int(uid) + 1)
+            path = os.path.join(UPLOADS, uid + ".jpg")
+            tmp = path + ".tmp"
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    title = os.path.splitext(os.path.basename(name or ""))[0].replace("_", " ")[:80] or "From your phone"
-    entry = {"id": uid, "title": title, "added": int(time.time())}
-    with UPLOADS_LOCK:
-        items = uploads_index()
-        items.append(entry)
-        uploads_save(items)
+                im.save(tmp, "JPEG", quality=92, subsampling=0, optimize=True)
+                with open(tmp, "rb") as f:
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            clean_title = _clean_text(title, 80) or _clean_text(
+                os.path.splitext(os.path.basename(name or ""))[0].replace("_", " "), 80
+            ) or "From your phone"
+            clean_album = _clean_text(album, 60)
+            clean_artist = _clean_text(artist, 80)
+            clean_fit = _clean_fit(fit)
+            entry = {"id": uid, "title": clean_title, "added": int(time.time())}
+            if clean_album and clean_album != PHONE_ALBUM:
+                entry["album"] = clean_album
+            if clean_artist:
+                entry["artist"] = clean_artist
+            if clean_fit != "auto":
+                entry["fit"] = clean_fit
+            items = uploads_index()
+            items.append(entry)
+            uploads_save(items)
     return entry
 
 
@@ -505,19 +629,24 @@ PHONE_ALBUM = "Your pictures"                    # the same name as in the playe
 def albums_info():
     """The albums the frame has (how many pictures, how many of them hidden) and which ones play."""
     counts, default, items, origin = {}, [], [], "github"
+    gallery_albums = set()
     try:
         gal = os.path.join("/media/eo1gallery", open("/media/eo1gallery/active").read().strip())
         m = json.load(open(os.path.join(gal, "manifest.json"), encoding="utf-8"))
         default = m.get("settings", {}).get("albums") or []
         origin = "github" if "github" in gal else "immich" if m.get("from") == "immich" else "server"
-        items = [(it.get("album") or "", "local-" + it["id"]) for it in m.get("items", [])]
+        for it in m.get("items", []):
+            ak = it.get("album") or ""
+            gallery_albums.add(ak)
+            items.append((ak, "local-" + it["id"], origin))
     except (OSError, ValueError, KeyError):
         pass
-    items += [(PHONE_ALBUM, "local-up-" + e["id"]) for e in uploads_index()]
+    for e in uploads_index():
+        ak = e.get("album") or PHONE_ALBUM
+        items.append((ak, "local-up-" + e["id"], origin if ak in gallery_albums else "phone"))
     hid = {e["id"] for e in hidden_list()}
-    for key, iid in items:
-        a = counts.setdefault(key, {"name": key or "Gallery", "key": key, "count": 0, "hidden": 0,
-                                    "source": "phone" if key == PHONE_ALBUM else origin})
+    for key, iid, src in items:
+        a = counts.setdefault(key, {"name": key or "Gallery", "key": key, "count": 0, "hidden": 0, "source": src})
         a["count"] += 1
         a["hidden"] += iid in hid
     chosen = load_settings().get("albums")
@@ -527,7 +656,7 @@ def albums_info():
 
 def album_items(album=None):
     """The pictures the frame has, in gallery order: [(id "local-...", title, album, file path)], optionally of one
-    album. Gallery pictures, a video's poster for a video, and the phone's uploads ("Your pictures")."""
+    album. Gallery pictures, a video's poster for a video, and the phone's uploads."""
     out = []
     try:
         gal = os.path.join("/media/eo1gallery", open("/media/eo1gallery/active").read().strip())
@@ -538,7 +667,8 @@ def album_items(album=None):
     except (OSError, ValueError, KeyError):
         pass
     for e in uploads_index():
-        out.append(("local-up-" + e["id"], e.get("title") or "", PHONE_ALBUM, os.path.join(UPLOADS, e["id"] + ".jpg")))
+        out.append(("local-up-" + e["id"], e.get("title") or "", e.get("album") or PHONE_ALBUM,
+                    os.path.join(UPLOADS, e["id"] + ".jpg")))
     return [x for x in out if album is None or x[2] == album]
 
 
@@ -790,12 +920,19 @@ MANUAL_OFF = "/run/eo1-manual-off"   # the owner switched the screen off by hand
 
 def manual_screen(on):
     """The screen switched by the owner (control page, live remote, the EO1's button). Off by hand while it was on
-    stays off past the next scheduled morning; on by hand lifts that."""
+    stays off past the next scheduled morning; on by hand lifts that and temporarily snoozes dark-room sleep."""
+    try:
+        os.remove(DARK_SLEEP)
+    except OSError:
+        pass
+    DARK_STATE["dark_since"] = None
+    DARK_STATE["bright_since"] = None
     if on:
         try:
             os.remove(MANUAL_OFF)
         except OSError:
             pass
+        DARK_STATE["snooze_until"] = time.monotonic() + max(float(DARK_CFG.get("delay", 180)), 600.0)
     elif screen_is_on():
         open(MANUAL_OFF, "w").close()
     screen(on)
@@ -817,6 +954,11 @@ def schedule_thread():
             now_min = t.tm_hour * 60 + t.tm_min
             off = bool(sch.get("enabled")) and any(in_window(now_min, w) for w in sch.get("windows", []))
             if off != last:
+                if off:
+                    try:
+                        os.remove(DARK_SLEEP)
+                    except OSError:
+                        pass
                 if (last is not None or off) and (off or not os.path.exists(MANUAL_OFF)):
                     screen(not off)                   # at start only a dark window acts (the EO1 starts on)
                 last = off
@@ -1134,7 +1276,13 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(413, "picture too large (40 MB max)")
             data = self.rfile.read(n)
             try:
-                e = save_upload(data, q.get("name", ""))
+                e = save_upload(
+                    data, q.get("name", ""),
+                    album=q.get("album", ""),
+                    artist=q.get("artist", ""),
+                    fit=q.get("fit", "auto"),
+                    title=q.get("title", ""),
+                )
                 end_welcome()
                 return self.reply(200, "Saved: " + e["title"], {"upload": e})
             except Exception as ex:  # noqa - not a picture, storage missing
@@ -1271,7 +1419,18 @@ class H(BaseHTTPRequestHandler):
                 "hidden": hidden_list(),
                 "titles": bool(settings.get("titles")),
                 "titleFont": settings.get("font", "sans"),
+                "titleStyle": settings.get("titleStyle", "caption"),
+                "clock": settings.get("clock", "off"),
+                "clock24h": bool(settings.get("clock24h")),
                 "edges": settings.get("edges", "blur"),
+                "pinned": bool(settings.get("pinned")),
+                "transition": settings.get("transition"),
+                "darkSleep": {
+                    "enabled": DARK_CFG["enabled"],
+                    "lux": DARK_CFG["lux"],
+                    "delay": DARK_CFG["delay"],
+                    "sleeping": os.path.exists(DARK_SLEEP),
+                },
                 "shuffle": settings.get("shuffle"),
                 "remote": ts_status(),
                 **albums_info(),
@@ -1298,23 +1457,135 @@ class H(BaseHTTPRequestHandler):
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=75)
             return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue())
+        if cmd == "updateUpload":                # edit title, artist, album, or per-image fit on an uploaded photo
+            uid = q.get("id", "")
+            if not uid.isdigit():
+                return self.reply(400, "id")
+            with UPLOADS_LOCK:
+                items = uploads_index()
+                found = None
+                for e in items:
+                    if e.get("id") == uid:
+                        found = e
+                        break
+                if not found:
+                    return self.reply(404, "no such picture")
+                if "title" in q:
+                    t = _clean_text(q["title"], 80)
+                    if t:
+                        found["title"] = t
+                if "artist" in q:
+                    a = _clean_text(q["artist"], 80)
+                    if a:
+                        found["artist"] = a
+                    else:
+                        found.pop("artist", None)
+                if "album" in q:
+                    alb = _clean_text(q["album"], 60)
+                    if alb and alb != PHONE_ALBUM:
+                        found["album"] = alb
+                    else:
+                        found.pop("album", None)
+                if "fit" in q:
+                    ft = _clean_fit(q["fit"])
+                    if ft != "auto":
+                        found["fit"] = ft
+                    else:
+                        found.pop("fit", None)
+                uploads_save(items)
+            player_local_cmd("refresh")
+            return self.reply(200, "Saved: " + found.get("title", ""), {"upload": found})
+        if cmd == "pin":                         # freeze/unfreeze the slideshow on the current picture
+            v = q.get("value", "toggle").lower()
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                if v == "toggle":
+                    pinned = not bool(cur.get("pinned"))
+                else:
+                    pinned = v in ("on", "1", "true", "yes")
+                cur["pinned"] = pinned
+                save_settings(cur)
+            player_local_cmd("refresh")
+            return self.reply(200, "Holding this picture" if pinned else "Slideshow resumed", {"pinned": pinned})
+        if cmd == "transition":                  # cross-fade speed in seconds ("auto" = gallery default)
+            v = q.get("value", "auto").strip().lower()
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                if v in ("", "auto", "default"):
+                    cur.pop("transition", None)
+                    msg = "Transition: gallery default"
+                else:
+                    try:
+                        sec = max(0.0, min(5.0, round(float(v), 2)))
+                    except ValueError:
+                        return self.reply(400, "value: seconds (0-5) or auto")
+                    cur["transition"] = sec
+                    msg = "Transition: instant" if sec == 0 else "Transition: %.1f s" % sec
+                save_settings(cur)
+            return self.reply(200, msg, {"transition": cur.get("transition")})
+        if cmd == "darkSleep":                   # auto-sleep when the room is dark (APDS9300 light sensor)
+            if "enabled" in q:
+                DARK_CFG["enabled"] = q["enabled"].lower() in ("on", "1", "true", "yes")
+            if q.get("lux") not in (None, ""):
+                try:
+                    DARK_CFG["lux"] = max(0.5, min(20.0, round(float(q["lux"]), 1)))
+                except ValueError:
+                    return self.reply(400, "lux must be a number")
+            if q.get("delay") not in (None, ""):
+                try:
+                    DARK_CFG["delay"] = max(30, min(1800, int(float(q["delay"]))))
+                except ValueError:
+                    return self.reply(400, "delay must be seconds")
+            DARK_STATE["dark_since"] = None
+            DARK_STATE["bright_since"] = None
+            DARK_STATE["snooze_until"] = 0.0
+            settings_set(darkSleep=dict(DARK_CFG))
+            return self.reply(200, "Dark room sleep %s (≤ %.1f lx for %d min)" % (
+                "on" if DARK_CFG["enabled"] else "off", DARK_CFG["lux"], max(1, round(DARK_CFG["delay"] / 60))),
+                {"darkSleep": dict(DARK_CFG, sleeping=os.path.exists(DARK_SLEEP))})
+        if cmd == "itemFit":                     # per-item Fit/Fill override for gallery or uploaded pictures
+            iid = q.get("id", "")
+            ft = _clean_fit(q.get("fit", "auto"))
+            if not iid.startswith("local-"):
+                return self.reply(400, "id: local-...")
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                m = dict(cur.get("itemFit") or {})
+                if ft == "auto":
+                    m.pop(iid, None)
+                else:
+                    m[iid] = ft
+                cur["itemFit"] = m
+                save_settings(cur)
+            player_local_cmd("refresh")
+            return self.reply(200, "Framing: " + ft)
         if cmd == "titles":
-            # titles on the pictures (lower left, TV screensaver style): kept on the frame
+            # titles, museum placard, clock overlay, font, and framing around pictures: kept on the frame
             with SETTINGS_LOCK:
                 cur = load_settings()
                 if q.get("font"):                      # the title font: sans (Inter), eo (Jost) or serif (Fraunces)
                     if q["font"] not in ("sans", "eo", "serif"):
                         return self.reply(400, "font: sans, eo or serif")
                     cur["font"] = q["font"]
-                elif q.get("edges"):                   # around pictures that do not fill the panel: blur, mat or black
-                    if q["edges"] not in ("blur", "mat", "black"):
-                        return self.reply(400, "edges: blur, mat or black")
+                elif q.get("edges"):                   # around pictures: blur, mat, black, or fill (smart crop)
+                    if q["edges"] not in ("blur", "mat", "black", "fill"):
+                        return self.reply(400, "edges: blur, mat, black or fill")
                     cur["edges"] = q["edges"]
+                elif q.get("style"):                   # title overlay style: caption or placard
+                    if q["style"] not in ("caption", "placard"):
+                        return self.reply(400, "style: caption or placard")
+                    cur["titleStyle"] = q["style"]
+                elif q.get("clock"):                   # corner clock: off, top-right, or bottom-right
+                    if q["clock"] not in ("off", "top-right", "bottom-right"):
+                        return self.reply(400, "clock: off, top-right or bottom-right")
+                    cur["clock"] = q["clock"]
+                elif "clock24h" in q:
+                    cur["clock24h"] = q["clock24h"].lower() in ("on", "1", "true", "yes", "24")
                 else:
                     cur["titles"] = q.get("value", "on").lower() in ("on", "1", "true", "yes")
                 save_settings(cur)
-            player_local_cmd("refresh")           # the picture on screen again, with or without its title
-            return self.reply(200, "Titles %s, font %s" % ("on" if cur.get("titles") else "off", cur.get("font", "sans")))
+            player_local_cmd("refresh")           # redraw the picture on screen immediately
+            return self.reply(200, "Display updated")
         if cmd in ("hide", "unhide"):
             # hide an item of the frame's own slideshow (GitHub gallery, server copy, uploads) without deleting it
             # anywhere: kept on the frame, works offline. id = the player's item id ("local-..."), or the
@@ -1504,8 +1775,13 @@ class H(BaseHTTPRequestHandler):
             if d.get("error"):
                 return self.reply(502, "Update: " + d["error"], d)
             if v == "check":
-                return self.reply(200, ("Version %s is available" % d["latest"]) if d["available"]
-                                  else "Up to date (%s)" % d["current"], d)
+                if d["available"]:
+                    msg = "Version %s is available" % d["latest"]
+                elif not d.get("latest") and d.get("notes"):
+                    msg = "%s (%s)" % (d["notes"], d["current"])
+                else:
+                    msg = "Up to date (%s)" % d["current"]
+                return self.reply(200, msg, d)
             return self.reply(200 if d.get("ok") else 409, d.get("message", ""), d)
         if cmd == "pairStart":
             # connect a computer: a one-time code (10 minutes) and the commands that use it

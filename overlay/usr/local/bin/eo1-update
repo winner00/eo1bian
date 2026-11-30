@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 
 KEY = "/usr/share/eo1/update-key.pem"
@@ -28,6 +29,7 @@ VERSION_FILE = "/etc/eo1bian-version"
 WORK = "/run/eo1-update"
 STICK = "/media/eo1usb"
 ALLOWED = ("patches/10-eo1.tar.gz", "uInitrd", "eo1.dtb", "zImage", "6x_bootscript")
+EMMC_DT_STATUS = "/proc/device-tree/soc/bus@2100000/mmc@219c000/status"
 
 
 def current():
@@ -37,15 +39,37 @@ def current():
         return "0"
 
 
+def _conf_val(key):
+    try:
+        for line in open("/etc/eo1/eo1.conf", encoding="utf-8"):
+            if line.startswith(key + "="):
+                return line.strip().split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def no_emmc_active():
+    """True when the running device tree disabled the internal eMMC (usdhc4, NO_EMMC=1)."""
+    try:
+        raw = open(EMMC_DT_STATUS, "rb").read().rstrip(b"\x00").decode("ascii", "ignore").strip()
+        return raw == "disabled"
+    except OSError:
+        return False
+
+
+def allow_dtb_update():
+    if os.environ.get("EO1_ALLOW_DTB_UPDATE") == "1":
+        return True
+    return _conf_val("allow_dtb_update").lower() in ("1", "true", "yes", "on")
+
+
 def channel():
     if os.environ.get("EO1_UPDATE_CHANNEL"):
         return os.environ["EO1_UPDATE_CHANNEL"]
-    try:
-        for line in open("/etc/eo1/eo1.conf", encoding="utf-8"):
-            if line.startswith("update_repo=") and line.strip().split("=", 1)[1]:
-                return line.strip().split("=", 1)[1]
-    except OSError:
-        pass
+    v = _conf_val("update_repo")
+    if v:
+        return v
     try:
         return open("/usr/share/eo1/update-repo").read().strip()
     except OSError:
@@ -64,12 +88,17 @@ def vtuple(v):
 
 def latest():
     repo = channel()
-    if not repo:
-        raise RuntimeError("no update channel set")
+    if not repo or repo.lower() in ("off", "none", "disabled"):
+        return "", "Updates are disabled in eo1.txt", None
     url = repo if repo.startswith(("http://", "https://")) else "https://api.github.com/repos/%s/releases/latest" % repo
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "eo1bian"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        rel = json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            rel = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return "", "No updates published on %s yet" % repo, None
+        raise
     asset = next((a for a in rel.get("assets", []) if a["name"] == "eo1bian-update.tar"), None)
     return rel.get("tag_name", ""), rel.get("body", "") or "", asset
 
@@ -77,8 +106,8 @@ def latest():
 def _check():
     tag, notes, asset = latest()
     cur = current()
-    return {"current": cur, "latest": tag, "available": bool(asset) and vtuple(tag) > vtuple(cur),
-            "notes": notes[:2000]}, asset
+    return {"current": cur, "latest": tag, "available": bool(asset) and bool(tag) and vtuple(tag) > vtuple(cur),
+            "notes": notes[:2000], "channel": channel()}, asset
 
 
 def check():
@@ -129,6 +158,9 @@ def apply():
             m = json.load(f)
         if m.get("version") != st["latest"]:
             raise RuntimeError("the update's version does not match the release")
+        if "eo1.dtb" in m["files"] and no_emmc_active() and not allow_dtb_update():
+            raise RuntimeError("update includes eo1.dtb which would re-enable the disabled eMMC "
+                               "(set allow_dtb_update=yes in eo1.txt to override)")
         staged = []
         for name, digest in m["files"].items():
             if name not in ALLOWED:
