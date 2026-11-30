@@ -120,7 +120,7 @@ def fit_picture(data, dst):
     from PIL import Image, ImageOps
     im = Image.open(io.BytesIO(data))
     if im.format == "JPEG":
-        im.draft("RGB", (1080 * 2, 1920 * 2))
+        im.draft("RGB", (2560 * 2, 2560 * 2))
     im = ImageOps.exif_transpose(im) or im
     if im.mode in ("RGBA", "LA", "P"):
         im = im.convert("RGBA")
@@ -129,7 +129,7 @@ def fit_picture(data, dst):
         im = bg
     im = im.convert("RGB")
     w, h = im.size
-    s = min(1080 / w, 1920 / h)
+    s = min(2560 / max(w, h), 1920 / min(w, h))
     if s < 1:
         im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
     tmp = dst + ".part"

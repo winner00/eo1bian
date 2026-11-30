@@ -166,6 +166,18 @@ def settings_set(**kv):
         return cur
 
 
+def effective_rotate(c=None):
+    """Active panel rotation (0, 90, 180, 270): settings.json override from control page, else eo1.conf."""
+    v = load_settings().get("rotate")
+    if v in (0, 90, 180, 270):
+        return int(v)
+    try:
+        r = int((c or conf()).get("rotate", "90") or 0) % 360
+        return r if r in (0, 90, 180, 270) else 90
+    except ValueError:
+        return 90
+
+
 # ------------------------------------------------------------------ automatic brightness (APDS9300)
 AUTO_FILE = "/run/eo1-auto-brightness.json"
 # default from eo1.txt (auto_brightness=on|off, auto_curve=low|default|high; on since 3 Nov 2026), then the
@@ -1137,8 +1149,10 @@ def panel_shot(w, quality, jpeg, c):
     """Real screenshot of the panel via eo1-grab (debian/build/eo1-grab.c): the scanned-out framebuffer as a
     small RGB copy, turned to the viewer's orientation. w = width of the result (viewer side)."""
     from PIL import Image
-    w = max(32, min(1080, w))
-    scale = max(1, min(8, 1080 // w))
+    rot = effective_rotate(c)
+    full_w = 1080 if rot in (90, 270) else 1920
+    w = max(32, min(full_w, w))
+    scale = max(1, min(8, full_w // w))
     path = "/run/eo1-shot-%d" % threading.get_ident()    # the control page and the live remote overlap
     r = subprocess.run(["/usr/local/bin/eo1-grab", path, "1", "0", str(scale)], capture_output=True, timeout=20)
     if r.returncode != 0:
@@ -1156,7 +1170,6 @@ def panel_shot(w, quality, jpeg, c):
         raise RuntimeError("unexpected grab format " + head[1])
     gw, gh, pitch = int(head[2]), int(head[3]), int(head[4])
     im = Image.frombytes("RGB", (gw, gh), blob[nl + 1:nl + 1 + gh * pitch], "raw", "RGB", pitch)
-    rot = int(c.get("rotate", "270") or 0) % 360
     if rot:
         im = im.rotate(rot, expand=True)
     im = im.resize((w, max(1, round(im.height * w / im.width))))
@@ -1423,6 +1436,7 @@ class H(BaseHTTPRequestHandler):
                 "clock": settings.get("clock", "off"),
                 "clock24h": bool(settings.get("clock24h")),
                 "edges": settings.get("edges", "blur"),
+                "rotate": effective_rotate(c),
                 "pinned": bool(settings.get("pinned")),
                 "transition": settings.get("transition"),
                 "darkSleep": {
@@ -1447,6 +1461,18 @@ class H(BaseHTTPRequestHandler):
                 ),
                 "install": read_install(),
                 "hostname": socket.gethostname()})
+        if cmd == "rotate":                      # live frame orientation: 0, 90, 180, or 270
+            try:
+                rot = int(q.get("value", "90")) % 360
+            except ValueError:
+                return self.reply(400, "value: 0, 90, 180 or 270")
+            if rot not in (0, 90, 180, 270):
+                return self.reply(400, "value: 0, 90, 180 or 270")
+            settings_set(rotate=rot)
+            player_local_cmd("refresh")
+            SPLASH_NOW.set()
+            labels = {90: "Portrait", 270: "Portrait (flipped)", 0: "Landscape", 180: "Landscape (flipped)"}
+            return self.reply(200, "Orientation: " + labels[rot], {"rotate": rot})
         if cmd == "uploadThumb":                 # small preview for the control page
             from PIL import Image
             uid = q.get("id", "")
@@ -2193,7 +2219,9 @@ def splash_thread():
             url, loader = _splash_source(c)
             if not url:
                 continue
-            if url == last_url or (not now_wanted and last_write and time.monotonic() - last_write < SPLASH_MIN_INTERVAL):
+            rot = effective_rotate(c)
+            splash_key = (url, rot)
+            if splash_key == last_url or (not now_wanted and last_write and time.monotonic() - last_write < SPLASH_MIN_INTERVAL):
                 continue
             data = loader()
             # no splash.bmp any more: the EO1 U-Boot never shows it (2 MB on a 20 MB boot partition)
@@ -2203,7 +2231,7 @@ def splash_thread():
                 # the cage background is only for player=browser; 4 MB the 20 MB boot partition cannot spare
                 del names["rgba"]
                 stale = f"rm -f {STICK}/state/splash.rgba.gz; "
-            imgs = splash_images(data, c.get("rotate", "270"), want=tuple(names))
+            imgs = splash_images(data, rot, want=tuple(names))
             try:
                 for k, n in names.items():
                     with open("/run/" + n, "wb") as f:
@@ -2212,7 +2240,7 @@ def splash_thread():
                                      for n in names.values())
                 rc, _, err = sh(["eo1-stick-write", "sh", "-c", script], timeout=120)
                 if rc == 0:
-                    last_url, last_write = url, time.monotonic()
+                    last_url, last_write = splash_key, time.monotonic()
                 else:  # e.g. the partition was full: never leave half-written .tmp files behind
                     sh(["eo1-stick-write", "sh", "-c", f"rm -f {STICK}/state/*.tmp"], timeout=60)
             finally:

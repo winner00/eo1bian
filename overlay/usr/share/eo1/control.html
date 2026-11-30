@@ -100,6 +100,11 @@
   .modal-head { display: grid; grid-template-columns: 76px 1fr; gap: 12px; align-items: center; }
   .modal-head img { width: 76px; aspect-ratio: 9/16; object-fit: cover; border-radius: 8px; background: #000; }
   button.danger { background: rgba(229,103,90,.16); border-color: var(--danger); color: var(--danger); }
+  body.landscape .now { grid-template-columns: 144px 1fr; }
+  body.landscape .now img { width: 144px; aspect-ratio: 16/9; }
+  body.landscape .thumb img { aspect-ratio: 16/9; }
+  body.landscape .modal-head { grid-template-columns: 124px 1fr; }
+  body.landscape .modal-head img { width: 124px; aspect-ratio: 16/9; }
 </style>
 </head>
 <body>
@@ -282,7 +287,14 @@
       <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
       <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
     </div>
-    <label class="line"><span>Framing</span><span class="muted">when a picture doesn't match 9:16</span></label>
+    <label class="line"><span>Orientation</span><span class="muted" id="rotnote">portrait or landscape</span></label>
+    <div class="row2">
+      <button id="rot-90" onclick="cmd('rotate', {value: '90'})">Portrait</button>
+      <button id="rot-270" onclick="cmd('rotate', {value: '270'})">Portrait ↻</button>
+      <button id="rot-0" onclick="cmd('rotate', {value: '0'})">Landscape</button>
+      <button id="rot-180" onclick="cmd('rotate', {value: '180'})">Landscape ↻</button>
+    </div>
+    <label class="line"><span>Framing</span><span class="muted" id="framenote">when a picture doesn't match 9:16</span></label>
     <div class="switch">
       <button id="edges-blur" onclick="cmd('titles', {edges: 'blur'})">Blur</button>
       <button id="edges-mat" onclick="cmd('titles', {edges: 'mat'})">Mat</button>
@@ -930,6 +942,12 @@ function render() {
   for (const c2 of ['off', 'top-right', 'bottom-right']) $('clock-' + c2).classList.toggle('on', clk === c2);
   $('clock24row').style.display = clk === 'off' ? 'none' : '';
   $('c24-on').classList.toggle('on', !!st.clock24h); $('c24-off').classList.toggle('on', !st.clock24h);
+  const rot = st.rotate == null ? 90 : Number(st.rotate);
+  const land = rot === 0 || rot === 180;
+  document.body.classList.toggle('landscape', land);
+  for (const r of [90, 270, 0, 180]) $('rot-' + r).classList.toggle('on', rot === r);
+  $('rotnote').textContent = land ? '1920×1080 horizontal' : '1080×1920 vertical';
+  $('framenote').textContent = land ? "when a picture doesn't match 16:9" : "when a picture doesn't match 9:16";
   for (const e of ['blur', 'mat', 'black', 'fill']) $('edges-' + e).classList.toggle('on', (st.edges || 'blur') === e);
   for (const f of ['sans', 'eo', 'serif']) $('font-' + f).classList.toggle('on', (st.titleFont || 'sans') === f);
   const hid = st.hidden || [];
@@ -994,12 +1012,13 @@ async function refresh(forceShot) {
     st = (await call('status'));
     render();
     const s = st.showing || {};
-    const shotKey = JSON.stringify([s.id, st.screenOn, s.showing]);
+    const shotKey = JSON.stringify([s.id, st.screenOn, s.showing, st.rotate]);
     const now = Date.now();
     if (forceShot || shotKey !== lastShotKey || (s.type === 'video' && now - lastShotAt > 60000)) {
       lastShotKey = shotKey;
       lastShotAt = now;
-      $('shot').src = '/?' + new URLSearchParams({cmd: 'screenshot', w: 270, q: 70, token: T, t: now});
+      const w = (st.rotate === 0 || st.rotate === 180) ? 380 : 270;
+      $('shot').src = '/?' + new URLSearchParams({cmd: 'screenshot', w, q: 70, token: T, t: now});
     }
   } catch (e) {
     $('title').textContent = /token/i.test(e.message) ? 'This link has no access code. Hold the button on the EO1 for 4 seconds and scan the QR code it shows.' : 'Cannot reach EO1';
@@ -1008,7 +1027,8 @@ async function refresh(forceShot) {
 // full screen: what the frame shows right now, in a size for the phone's screen, refreshed while open
 let bigTimer = null;
 function bigUrl() {
-  const w = Math.min(1080, Math.round(Math.min(screen.width, innerWidth) * (devicePixelRatio || 1)));
+  const maxW = (st.rotate === 0 || st.rotate === 180) ? 1920 : 1080;
+  const w = Math.min(maxW, Math.round(Math.min(screen.width, innerWidth) * (devicePixelRatio || 1)));
   return '/?' + new URLSearchParams({cmd: 'screenshot', w, q: 85, token: T, t: Date.now()});
 }
 function openBig() {
