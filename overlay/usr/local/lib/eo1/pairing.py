@@ -7,7 +7,6 @@ there is none, sends the public half with the code, and adds a "Host eo1" shortc
   POST /pair/<code>         the public key (text) -> added to authorized_keys, SSH started
 Keys are kept on the boot partition (ssh/authorized_keys, read by the initramfs at every start) and live in
 /home/eo1/.ssh/authorized_keys. Ten wrong codes in a row cancel the current code."""
-import json
 import os
 import re
 import secrets
@@ -22,25 +21,26 @@ SAVED = STICK + "/ssh/authorized_keys"
 TTL = 600
 KEY_RE = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]{40,}( [^\r\n]{0,200})?$")
 _lock = threading.Lock()
-_state = {"code": None, "expires": 0, "wrong": 0}
+_state = {"code": None, "expires": 0, "mono_expires": 0.0, "wrong": 0}
 
 
 def start():
     """A new code for the control page (replaces an older one)."""
     with _lock:
-        _state.update(code="%04d" % secrets.randbelow(10000), expires=time.time() + TTL, wrong=0)
+        _state.update(code="%04d" % secrets.randbelow(10000), expires=time.time() + TTL,
+                      mono_expires=time.monotonic() + TTL, wrong=0)
         return _state["code"], int(_state["expires"])
 
 
 def check(code, use=False):
     with _lock:
-        ok = bool(_state["code"]) and time.time() < _state["expires"] and secrets.compare_digest(code, _state["code"])
+        ok = bool(_state["code"]) and time.monotonic() < _state["mono_expires"] and secrets.compare_digest(code, _state["code"])
         if not ok:
             _state["wrong"] += 1
             if _state["wrong"] >= 10:
-                _state.update(code=None, expires=0)
+                _state.update(code=None, expires=0, mono_expires=0.0)
         elif use:
-            _state.update(code=None, expires=0)
+            _state.update(code=None, expires=0, mono_expires=0.0)
         return ok
 
 

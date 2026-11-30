@@ -11,6 +11,7 @@ import glob
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 
 BUS, ADDR, I2C_SLAVE_FORCE = "/dev/i2c-2", 0x5A, 0x0706
@@ -32,7 +33,9 @@ def conf():
 
 
 def screen_is_on():
-    """Read the panel state straight from the backlight (bl_power 0 = on); no agent round trip needed."""
+    """Read the panel state straight from the backlight (bl_power 0 = on) and dim-mode flag; no agent round trip."""
+    if os.path.exists("/run/eo1-dimmed"):
+        return False
     for b in sorted(glob.glob("/sys/class/backlight/*")):
         try:
             return open(os.path.join(b, "bl_power")).read().strip() == "0"
@@ -42,7 +45,8 @@ def screen_is_on():
 
 
 def agent(cmd):
-    url = "http://127.0.0.1:2324/?cmd=%s&token=%s" % (cmd, conf().get("token", "eo1"))
+    q = urllib.parse.urlencode({"cmd": cmd, "token": conf().get("token", "eo1")})
+    url = "http://127.0.0.1:2324/?" + q
     with urllib.request.urlopen(url, timeout=5) as r:
         return json.loads(r.read().decode() or "{}")
 
@@ -86,6 +90,8 @@ class MPR121:
     def status(self):
         os.write(self.fd, bytes([0x00]))
         s = os.read(self.fd, 2)
+        if len(s) != 2:
+            raise OSError("short I2C read from MPR121 (%d bytes)" % len(s))
         return s[0] | ((s[1] & 0x1F) << 8)
 
 
@@ -109,9 +115,10 @@ def main():
             if chip is not None:
                 chip.close()                 # one leaked fd per error ran the process out of fds
             chip = None
+            started = None                   # do not turn an I2C error + 5 s retry into a very long press
             time.sleep(5)
             continue
-        now = time.time()
+        now = time.monotonic()
         if now - last_check > 1.0:          # log backlight changes made by anyone (bring-up: who darkens the panel?)
             last_check = now
             on = screen_is_on()

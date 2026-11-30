@@ -146,11 +146,28 @@ static void wait_flip(int timeout_ms)
 	}
 }
 
+static int overlay_on = -1;     /* when !alpha_prop: whether overlay plane L[1] is currently enabled */
+
+static void add_plane_geom(drmModeAtomicReq *req, Layer *l)
+{
+	struct plane_props *p = &l->p;
+	drmModeAtomicAddProperty(req, l->id, p->crtc, crtc_id);
+	drmModeAtomicAddProperty(req, l->id, p->src_x, 0);
+	drmModeAtomicAddProperty(req, l->id, p->src_y, 0);
+	drmModeAtomicAddProperty(req, l->id, p->src_w, (uint64_t)W << 16);
+	drmModeAtomicAddProperty(req, l->id, p->src_h, (uint64_t)H << 16);
+	drmModeAtomicAddProperty(req, l->id, p->crtc_x, 0);
+	drmModeAtomicAddProperty(req, l->id, p->crtc_y, 0);
+	drmModeAtomicAddProperty(req, l->id, p->crtc_w, W);
+	drmModeAtomicAddProperty(req, l->id, p->crtc_h, H);
+}
+
 /* commit what changed: new framebuffers, the overlay alpha; the first commit sets the mode */
 static int commit(int modeset)
 {
 	drmModeAtomicReq *req = drmModeAtomicAlloc();
 	int changes = 0;
+	int want_overlay = alpha_prop ? 1 : (alpha_now > 0);
 	if (modeset) {
 		if (!L[1].fb && !L[1].want)          /* both layers need a buffer: the top one starts black, invisible */
 			L[1].want = black_fb;
@@ -159,27 +176,34 @@ static int commit(int modeset)
 		drmModeAtomicAddProperty(req, conn_id, prop_id(conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID"), crtc_id);
 		drmModeAtomicAddProperty(req, crtc_id, prop_id(crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID"), mode_blob);
 		drmModeAtomicAddProperty(req, crtc_id, prop_id(crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE"), 1);
-		for (int i = 0; i < 2; i++) {
-			struct plane_props *p = &L[i].p;
-			drmModeAtomicAddProperty(req, L[i].id, p->crtc, crtc_id);
-			drmModeAtomicAddProperty(req, L[i].id, p->src_x, 0);
-			drmModeAtomicAddProperty(req, L[i].id, p->src_y, 0);
-			drmModeAtomicAddProperty(req, L[i].id, p->src_w, (uint64_t)W << 16);
-			drmModeAtomicAddProperty(req, L[i].id, p->src_h, (uint64_t)H << 16);
-			drmModeAtomicAddProperty(req, L[i].id, p->crtc_x, 0);
-			drmModeAtomicAddProperty(req, L[i].id, p->crtc_y, 0);
-			drmModeAtomicAddProperty(req, L[i].id, p->crtc_w, W);
-			drmModeAtomicAddProperty(req, L[i].id, p->crtc_h, H);
+		add_plane_geom(req, &L[0]);
+		if (want_overlay) {
+			add_plane_geom(req, &L[1]);
+		} else {
+			drmModeAtomicAddProperty(req, L[1].id, L[1].p.crtc, 0);
+			drmModeAtomicAddProperty(req, L[1].id, L[1].p.fb, 0);
+		}
+		changes++;
+	} else if (!alpha_prop && want_overlay != overlay_on) {
+		if (want_overlay) {
+			add_plane_geom(req, &L[1]);
+			uint32_t fb1 = L[1].want ? L[1].want : (L[1].fb ? L[1].fb : black_fb);
+			drmModeAtomicAddProperty(req, L[1].id, L[1].p.fb, fb1);
+		} else {
+			drmModeAtomicAddProperty(req, L[1].id, L[1].p.crtc, 0);
+			drmModeAtomicAddProperty(req, L[1].id, L[1].p.fb, 0);
 		}
 		changes++;
 	}
 	for (int i = 0; i < 2; i++) {
+		if (i == 1 && !want_overlay)
+			continue;
 		if (L[i].want) {
 			drmModeAtomicAddProperty(req, L[i].id, L[i].p.fb, L[i].want);
 			changes++;
 		}
 	}
-	if (alpha_prop && alpha_now != alpha_set) {
+	if (alpha_prop && (modeset || alpha_now != alpha_set)) {
 		drmModeAtomicAddProperty(req, L[1].id, alpha_prop, alpha_now);
 		changes++;
 	}
@@ -196,7 +220,15 @@ static int commit(int modeset)
 	}
 	flip_pending = 1;
 	alpha_set = alpha_now;
+	overlay_on = want_overlay;
 	for (int i = 0; i < 2; i++) {
+		if (i == 1 && !want_overlay) {
+			if (L[i].want) {
+				L[i].fb = 0;
+				L[i].want = 0;
+			}
+			continue;
+		}
 		if (!L[i].want)
 			continue;
 		L[i].fb = L[i].want;
@@ -226,9 +258,9 @@ typedef struct {
 	GstAppSrc *in;
 	GstAppSink *sink;
 	GThread *loader, *feeder;
-	volatile int stop, ready, failed;
+	gint stop, ready, failed;    /* accessed via g_atomic_int_* across threads */
 	int have;                    /* a first frame has been put on its layer */
-	struct { int dfd; uint32_t handle, fb; } cache[16];   /* dmabuf -> framebuffer, per decoder buffer */
+	struct { int dfd; uint32_t handle, fb; } cache[32];   /* dmabuf -> framebuffer, per decoder buffer */
 	int ncache;
 	char err[256];
 } Src;
@@ -238,6 +270,9 @@ static uint32_t yuyv_pitch;     /* the pitch every layer buffer must have (the V
 /* a YUYV dumb buffer + framebuffer; *map is its memory (unmap with size *size) */
 static int yuyv_dumb(uint32_t *handle, uint32_t *fbid, uint8_t **map, uint64_t *size, uint32_t *pitch)
 {
+	*handle = 0;
+	*fbid = 0;
+	*map = MAP_FAILED;
 	struct drm_mode_create_dumb c = {.width = W, .height = H, .bpp = 16};
 	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &c) < 0)
 		return -1;
@@ -248,12 +283,25 @@ static int yuyv_dumb(uint32_t *handle, uint32_t *fbid, uint8_t **map, uint64_t *
 		return -1;
 	}
 	struct drm_mode_map_dumb m = {.handle = c.handle};
-	drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m);
+	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m) < 0) {
+		drmModeRmFB(fd, *fbid);
+		*fbid = 0;
+		struct drm_mode_destroy_dumb d = {.handle = c.handle};
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+		return -1;
+	}
 	*map = mmap(0, c.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
+	if (*map == MAP_FAILED) {
+		drmModeRmFB(fd, *fbid);
+		*fbid = 0;
+		struct drm_mode_destroy_dumb d = {.handle = c.handle};
+		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+		return -1;
+	}
 	*handle = c.handle;
 	*size = c.size;
 	*pitch = c.pitch;
-	return *map == MAP_FAILED ? -1 : 0;
+	return 0;
 }
 
 static Src *image_src(const char *path)
@@ -262,6 +310,10 @@ static Src *image_src(const char *path)
 	if (!f)
 		return NULL;
 	Src *s = calloc(1, sizeof *s);
+	if (!s) {
+		fclose(f);
+		return NULL;
+	}
 	uint8_t *map;
 	uint64_t size;
 	uint32_t pitch;
@@ -274,7 +326,7 @@ static Src *image_src(const char *path)
 		fprintf(stderr, "warning: picture pitch %u, video pitch %u (switches will flash)\n", pitch, yuyv_pitch);
 	/* BGRX -> YUYV, BT.601 limited range; chroma = mean of the pixel pair */
 	uint8_t *row = malloc((size_t)W * 4), *out = malloc((size_t)W * 2);
-	int ok = 1;
+	int ok = row && out;
 	for (int y = 0; ok && y < H; y++) {
 		if (fread(row, 1, (size_t)W * 4, f) != (size_t)W * 4) {
 			ok = 0;
@@ -310,14 +362,16 @@ static Src *image_src(const char *path)
 static gpointer feeder(gpointer data)
 {
 	Src *s = data;
-	for (guint64 n = 0; !s->stop; n++) {
+	for (guint64 n = 0; !g_atomic_int_get(&s->stop); n++) {
 		GstClockTime off = n * s->period;
-		for (guint i = 0; i < s->aus->len && !s->stop; i++) {
+		for (guint i = 0; i < s->aus->len && !g_atomic_int_get(&s->stop); i++) {
 			GstBuffer *b = gst_buffer_copy(g_ptr_array_index(s->aus, i));
 			if (GST_BUFFER_PTS_IS_VALID(b))
 				GST_BUFFER_PTS(b) += off;
 			if (GST_BUFFER_DTS_IS_VALID(b))
 				GST_BUFFER_DTS(b) += off;
+			if (i == 0 && n > 0)
+				GST_BUFFER_FLAG_UNSET(b, GST_BUFFER_FLAG_DISCONT);
 			if (gst_app_src_push_buffer(s->in, b) != GST_FLOW_OK)
 				return NULL;
 		}
@@ -349,15 +403,29 @@ static gpointer loader(gpointer data)
 	g_free(desc);
 	if (!p) {
 		snprintf(s->err, sizeof s->err, "demux: %s", e ? e->message : "?");
-		s->failed = 1;
+		g_clear_error(&e);
+		g_atomic_int_set(&s->failed, 1);
 		return NULL;
 	}
 	GstAppSink *sk = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(p), "s"));
 	gst_element_set_state(p, GST_STATE_PLAYING);
-	GstClockTime first = GST_CLOCK_TIME_NONE, end = 0;
+	GstClockTime first = GST_CLOCK_TIME_NONE, end = 0, dur_guess = 0;
 	GstSample *sm;
 	s->aus = g_ptr_array_new_with_free_func((GDestroyNotify)gst_buffer_unref);
-	while ((sm = gst_app_sink_pull_sample(sk))) {
+	while (!g_atomic_int_get(&s->stop)) {
+		sm = gst_app_sink_try_pull_sample(sk, 100 * GST_MSECOND);
+		if (!sm) {
+			if (gst_app_sink_is_eos(sk))
+				break;
+			GstBus *db = gst_element_get_bus(p);
+			GstMessage *dm = gst_bus_pop_filtered(db, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
+			gst_object_unref(db);
+			if (dm) {
+				gst_message_unref(dm);
+				break;
+			}
+			continue;
+		}
 		if (!s->caps)
 			s->caps = gst_caps_ref(gst_sample_get_caps(sm));
 		GstBuffer *b = gst_sample_get_buffer(sm);
@@ -365,7 +433,9 @@ static gpointer loader(gpointer data)
 		if (GST_CLOCK_TIME_IS_VALID(pts)) {
 			if (!GST_CLOCK_TIME_IS_VALID(first) || pts < first)
 				first = pts;
-			GstClockTime e2 = pts + (GST_CLOCK_TIME_IS_VALID(d) ? d : 0);
+			if (GST_CLOCK_TIME_IS_VALID(d))
+				dur_guess = d;
+			GstClockTime e2 = pts + (GST_CLOCK_TIME_IS_VALID(d) ? d : dur_guess);
 			if (e2 > end)
 				end = e2;
 		}
@@ -375,18 +445,26 @@ static gpointer loader(gpointer data)
 	gst_element_set_state(p, GST_STATE_NULL);
 	gst_object_unref(sk);
 	gst_object_unref(p);
-	if (!s->aus->len || !GST_CLOCK_TIME_IS_VALID(first) || end <= first) {
+	if (g_atomic_int_get(&s->stop))
+		return NULL;
+	if (!s->aus->len || !GST_CLOCK_TIME_IS_VALID(first)) {
 		snprintf(s->err, sizeof s->err, "no H.264 video in the file");
-		s->failed = 1;
+		g_atomic_int_set(&s->failed, 1);
 		return NULL;
 	}
-	s->period = end - first;
+	s->period = end > first ? end - first : dur_guess * s->aus->len;
+	if (s->period == 0) {
+		snprintf(s->err, sizeof s->err, "no H.264 video duration in the file");
+		g_atomic_int_set(&s->failed, 1);
+		return NULL;
+	}
 	s->pipe = gst_parse_launch("appsrc name=in format=time block=true max-bytes=1500000 ! "
 				   "v4l2h264dec capture-io-mode=dmabuf ! video/x-raw,format=YUY2 ! "
 				   "appsink name=sink sync=true max-buffers=2", &e);
 	if (!s->pipe) {
 		snprintf(s->err, sizeof s->err, "decoder: %s", e ? e->message : "?");
-		s->failed = 1;
+		g_clear_error(&e);
+		g_atomic_int_set(&s->failed, 1);
 		return NULL;
 	}
 	s->in = GST_APP_SRC(gst_bin_get_by_name(GST_BIN(s->pipe), "in"));
@@ -395,19 +473,23 @@ static gpointer loader(gpointer data)
 	gst_pad_add_probe(sp, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, alloc_probe, NULL, NULL);
 	gst_object_unref(sp);
 	gst_app_src_set_caps(s->in, s->caps);
+	if (g_atomic_int_get(&s->stop))
+		return NULL;
 	if (gst_element_set_state(s->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
 		snprintf(s->err, sizeof s->err, "the decoder does not start");
-		s->failed = 1;
+		g_atomic_int_set(&s->failed, 1);
 		return NULL;
 	}
 	s->feeder = g_thread_new("feeder", feeder, s);
-	s->ready = 1;
+	g_atomic_int_set(&s->ready, 1);
 	return NULL;
 }
 
 static Src *video_src(const char *path)
 {
 	Src *s = calloc(1, sizeof *s);
+	if (!s)
+		return NULL;
 	s->video = 1;
 	snprintf(s->path, sizeof s->path, "%s", path);
 	s->loader = g_thread_new("loader", loader, s);
@@ -416,7 +498,7 @@ static Src *video_src(const char *path)
 
 static void check_bus(Src *s)
 {
-	if (!s || !s->video || !s->pipe || s->failed)
+	if (!s || !s->video || !g_atomic_int_get(&s->ready) || !s->pipe || g_atomic_int_get(&s->failed))
 		return;
 	GstBus *bus = gst_element_get_bus(s->pipe);
 	GstMessage *m;
@@ -426,7 +508,7 @@ static void check_bus(Src *s)
 		snprintf(s->err, sizeof s->err, "%s", e ? e->message : "decoder error");
 		g_clear_error(&e);
 		gst_message_unref(m);
-		s->failed = 1;
+		g_atomic_int_set(&s->failed, 1);
 	}
 	gst_object_unref(bus);
 }
@@ -438,50 +520,56 @@ static uint32_t frame_fb(Src *s, GstSample *sm)
 	GstMemory *mem = gst_buffer_peek_memory(b, 0);
 	if (!gst_is_dmabuf_memory(mem)) {
 		snprintf(s->err, sizeof s->err, "decoder output is not a dmabuf");
-		s->failed = 1;
+		g_atomic_int_set(&s->failed, 1);
 		return 0;
 	}
 	int dfd = gst_dmabuf_memory_get_fd(mem);
 	for (int i = 0; i < s->ncache; i++)
 		if (s->cache[i].dfd == dfd)
 			return s->cache[i].fb;
+	if (s->ncache >= (int)(sizeof(s->cache) / sizeof(s->cache[0]))) {
+		snprintf(s->err, sizeof s->err, "decoder dmabuf cache full");
+		g_atomic_int_set(&s->failed, 1);
+		return 0;
+	}
 	GstVideoInfo vi;
 	gst_video_info_from_caps(&vi, gst_sample_get_caps(sm));
 	GstVideoMeta *vm = gst_buffer_get_video_meta(b);
-	uint32_t w = vm ? vm->width : GST_VIDEO_INFO_WIDTH(&vi), h = vm ? vm->height : GST_VIDEO_INFO_HEIGHT(&vi);
+	uint32_t w = vm ? vm->width : (uint32_t)GST_VIDEO_INFO_WIDTH(&vi);
+	uint32_t h = vm ? vm->height : (uint32_t)GST_VIDEO_INFO_HEIGHT(&vi);
 	if ((int)w != W || (int)h != H) {
 		snprintf(s->err, sizeof s->err, "video is %ux%u, the panel %dx%d", w, h, W, H);
-		s->failed = 1;
+		g_atomic_int_set(&s->failed, 1);
 		return 0;
 	}
 	uint32_t handle;
 	if (drmPrimeFDToHandle(fd, dfd, &handle)) {
 		snprintf(s->err, sizeof s->err, "dmabuf import: %s", strerror(errno));
-		s->failed = 1;
+		g_atomic_int_set(&s->failed, 1);
 		return 0;
 	}
-	uint32_t handles[4] = {handle}, pitches[4] = {vm ? vm->stride[0] : GST_VIDEO_INFO_PLANE_STRIDE(&vi, 0)},
+	uint32_t handles[4] = {handle}, pitches[4] = {vm ? (uint32_t)vm->stride[0] : (uint32_t)GST_VIDEO_INFO_PLANE_STRIDE(&vi, 0)},
 		 offsets[4] = {(uint32_t)(mem->offset + (vm ? vm->offset[0] : 0))}, fbid = 0;
 	if (pitches[0] != yuyv_pitch)
 		fprintf(stderr, "warning: video pitch %u, layer pitch %u (switches will flash)\n", pitches[0], yuyv_pitch);
 	if (drmModeAddFB2(fd, w, h, DRM_FORMAT_YUYV, handles, pitches, offsets, &fbid, 0)) {
 		snprintf(s->err, sizeof s->err, "framebuffer: %s", strerror(errno));
-		s->failed = 1;
+		struct drm_gem_close gc = {.handle = handle};
+		drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+		g_atomic_int_set(&s->failed, 1);
 		return 0;
 	}
-	if (s->ncache < 16) {
-		s->cache[s->ncache].dfd = dfd;
-		s->cache[s->ncache].handle = handle;
-		s->cache[s->ncache].fb = fbid;
-		s->ncache++;
-	}
+	s->cache[s->ncache].dfd = dfd;
+	s->cache[s->ncache].handle = handle;
+	s->cache[s->ncache].fb = fbid;
+	s->ncache++;
 	return fbid;
 }
 
 /* newest decoded frame of a video onto its layer (non-blocking). Returns 1 if the layer got a new frame. */
 static int pump(Src *s, Layer *l)
 {
-	if (!s || !s->video || !s->ready || s->failed || l->want)
+	if (!s || !s->video || !g_atomic_int_get(&s->ready) || g_atomic_int_get(&s->failed) || l->want)
 		return 0;
 	GstSample *sm = gst_app_sink_try_pull_sample(s->sink, 0);
 	if (!sm)
@@ -502,17 +590,25 @@ static void destroy(Src *s, Layer *l)
 	if (!s)
 		return;
 	if (s->video) {
+		/* stop loader/feeder first so interrupting a loading video does not stall flips */
+		g_atomic_int_set(&s->stop, 1);
 		/* the layer must not scan out the decoder's memory any more: black there first (it is hidden) */
-		if (l && l->fb && black_fb) {
-			if (flip_pending)
+		if (l) {
+			if (l->fb && black_fb) {
+				if (flip_pending)
+					wait_flip(200);
+				if (l->next) {
+					gst_sample_unref(l->next);
+					l->next = NULL;
+				}
+				l->want = black_fb;
+				commit(0);
 				wait_flip(200);
+			}
 			if (l->next) {
 				gst_sample_unref(l->next);
 				l->next = NULL;
 			}
-			l->want = black_fb;
-			commit(0);
-			wait_flip(200);
 			if (l->shown) {
 				gst_sample_unref(l->shown);
 				l->shown = NULL;
@@ -524,7 +620,6 @@ static void destroy(Src *s, Layer *l)
 		}
 		if (s->loader)
 			g_thread_join(s->loader);
-		s->stop = 1;
 		if (s->pipe)
 			gst_element_set_state(s->pipe, GST_STATE_NULL);
 		if (s->feeder)
@@ -648,17 +743,23 @@ static int setup(void)
 	uint32_t bh, bpitch;
 	uint8_t *bmap;
 	uint64_t bsize;
-	if (!yuyv_dumb(&bh, &black_fb, &bmap, &bsize, &bpitch)) {
-		yuyv_pitch = bpitch;
-		uint8_t *row = malloc((size_t)W * 2);
-		for (int x = 0; x < W * 2; x += 4) {
-			row[x] = 16; row[x + 1] = 128; row[x + 2] = 16; row[x + 3] = 128;
-		}
-		for (int y = 0; y < H; y++)
-			memcpy(bmap + (size_t)y * bpitch, row, (size_t)W * 2);
-		free(row);
-		munmap(bmap, bsize);
+	if (yuyv_dumb(&bh, &black_fb, &bmap, &bsize, &bpitch)) {
+		fprintf(stderr, "cannot allocate black framebuffer: %s\n", strerror(errno));
+		return -1;
 	}
+	yuyv_pitch = bpitch;
+	uint8_t *row = malloc((size_t)W * 2);
+	if (!row) {
+		munmap(bmap, bsize);
+		return -1;
+	}
+	for (int x = 0; x < W * 2; x += 4) {
+		row[x] = 16; row[x + 1] = 128; row[x + 2] = 16; row[x + 3] = 128;
+	}
+	for (int y = 0; y < H; y++)
+		memcpy(bmap + (size_t)y * bpitch, row, (size_t)W * 2);
+	free(row);
+	munmap(bmap, bsize);
 	return 0;
 }
 
@@ -673,6 +774,48 @@ static gpointer reader(gpointer data)
 		g_async_queue_push(cmds, g_strdup(line));
 	g_async_queue_push(cmds, g_strdup("quit\n"));
 	return NULL;
+}
+
+/* parse "image <path> [ms]" or "video <path> [ms]", preserving spaces inside <path> */
+static int parse_media_cmd(const char *line, int *is_video, char *path, size_t path_sz, int *ms)
+{
+	const char *p = NULL;
+	if (!strncmp(line, "image ", 6)) {
+		*is_video = 0;
+		p = line + 6;
+	} else if (!strncmp(line, "video ", 6)) {
+		*is_video = 1;
+		p = line + 6;
+	} else {
+		return 0;
+	}
+	while (*p == ' ' || *p == '\t')
+		p++;
+	size_t len = strlen(p);
+	while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t'))
+		len--;
+	if (!len)
+		return 0;
+	*ms = 0;
+	/* optional trailing non-negative integer fade duration */
+	size_t sp = len;
+	while (sp > 0 && p[sp - 1] != ' ' && p[sp - 1] != '\t')
+		sp--;
+	if (sp > 0 && sp < len) {
+		char *endp = NULL;
+		long v = strtol(p + sp, &endp, 10);
+		if (endp == p + len && v >= 0 && v <= 600000) {
+			*ms = (int)v;
+			len = sp;
+			while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t'))
+				len--;
+		}
+	}
+	if (!len || len >= path_sz)
+		return 0;
+	memcpy(path, p, len);
+	path[len] = '\0';
+	return 1;
 }
 
 int main(int argc, char **argv)
@@ -694,21 +837,34 @@ int main(int argc, char **argv)
 		int busy = nxt >= 0 || (cur >= 0 && src[cur] && src[cur]->video);
 		char *c = busy ? g_async_queue_timeout_pop(cmds, 4000) : g_async_queue_timeout_pop(cmds, 250000);
 		if (c) {
-			char path[1500];
-			int ms = 0;
+			char path[1024];
+			int is_video = 0, ms = 0;
 			if (!strncmp(c, "quit", 4)) {
 				done = 1;
-			} else if (sscanf(c, "image %1499s %d", path, &ms) >= 1 || sscanf(c, "video %1499s %d", path, &ms) >= 1) {
-				if (nxt >= 0) {                       /* a fade still running: land it at once */
-					alpha_now = nxt == 1 ? 0xffff : 0;
-					destroy(src[cur], &L[cur]);
-					src[cur] = NULL;
-					cur = nxt;
-					nxt = -1;
-					commit(0);
-					reply("ok 0");
+			} else if (parse_media_cmd(c, &is_video, path, sizeof path, &ms)) {
+				if (nxt >= 0) {                       /* a fade/load still running: land or abort it */
+					if (src[nxt] && src[nxt]->have) {
+						alpha_now = nxt == 1 ? 0xffff : 0;
+						if (flip_pending)
+							wait_flip(200);
+						if (commit(modeset) == 0)
+							modeset = 0;
+						wait_flip(100);
+						if (cur >= 0) {
+							destroy(src[cur], &L[cur]);
+							src[cur] = NULL;
+						}
+						cur = nxt;
+						nxt = -1;
+						reply("ok 0");
+					} else {
+						destroy(src[nxt], &L[nxt]);
+						src[nxt] = NULL;
+						nxt = -1;
+						reply("error superseded before first frame");
+					}
 				}
-				Src *s = c[0] == 'i' ? image_src(path) : video_src(path);
+				Src *s = is_video ? video_src(path) : image_src(path);
 				if (!s) {
 					reply("error cannot read %s", path);
 				} else {
@@ -748,7 +904,7 @@ int main(int argc, char **argv)
 		}
 		if (nxt >= 0) {
 			Src *s = src[nxt];
-			if (s->failed) {
+			if (g_atomic_int_get(&s->failed)) {
 				reply("error %s", s->err);
 				destroy(s, &L[nxt]);
 				src[nxt] = NULL;
@@ -762,8 +918,10 @@ int main(int argc, char **argv)
 					src[nxt] = NULL;
 					nxt = -1;
 				}
-				if (!flip_pending && (L[0].want || L[1].want))
-					commit(modeset), modeset = 0;
+				if (!flip_pending && (L[0].want || L[1].want)) {
+					if (commit(modeset) == 0)
+						modeset = 0;
+				}
 				continue;
 			}
 			if (!fstart)
@@ -774,9 +932,14 @@ int main(int argc, char **argv)
 			double e = k * k * (3 - 2 * k);           /* smoothstep, like the browser's cross-fade */
 			/* top layer coming in: alpha up; bottom layer revealed: top alpha down */
 			alpha_now = (uint32_t)((nxt == 1 ? e : 1 - e) * 0xffff + 0.5);
-			if (!flip_pending)
-				commit(modeset), modeset = 0;
-			if (k >= 1 && !flip_pending) {
+			int commit_ok = 1;
+			if (!flip_pending) {
+				if (commit(modeset) == 0)
+					modeset = 0;
+				else
+					commit_ok = 0;
+			}
+			if (k >= 1 && commit_ok && alpha_set == alpha_now && !L[nxt].want) {
 				wait_flip(100);
 				if (cur >= 0) {
 					destroy(src[cur], &L[cur]);
@@ -788,12 +951,16 @@ int main(int argc, char **argv)
 			}
 			continue;
 		}
-		if (!flip_pending && (L[0].want || L[1].want))
-			commit(modeset), modeset = 0;
-		if (cur >= 0 && src[cur] && src[cur]->failed)
-			fprintf(stderr, "video failed: %s\n", src[cur]->err), src[cur]->failed = 2;
+		if (!flip_pending && (L[0].want || L[1].want)) {
+			if (commit(modeset) == 0)
+				modeset = 0;
+		}
+		if (cur >= 0 && src[cur] && g_atomic_int_get(&src[cur]->failed) == 1) {
+			fprintf(stderr, "video failed: %s\n", src[cur]->err);
+			g_atomic_int_set(&src[cur]->failed, 2);
+		}
 	}
 	for (int i = 0; i < 2; i++)
-		destroy(src[i], NULL);
+		destroy(src[i], &L[i]);
 	return 0;
 }

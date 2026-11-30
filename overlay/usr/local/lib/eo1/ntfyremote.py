@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -51,7 +52,7 @@ PLAYER = "/run/eo1-player.json"                  # what the player shows (writte
 FAST_S = 5                                       # after a command: look every 0.2 s for this long
 WATCH_S = 300                                    # a "watch" keeps status coming for 5 minutes
 MAX_AGE_MS = 120_000                             # commands older (or newer) than this are refused
-_state = {"watch_until": 0.0, "nonces": {}, "last_sig": None, "stop": None, "sent": []}
+_state = {"watch_until": 0.0, "watch_mono": 0.0, "nonces": {}, "last_sig": None, "stop": None, "sent": []}
 _kick = threading.Event()                        # a command was carried out: look at the screen again at once
 _lock = threading.Lock()
 
@@ -162,15 +163,17 @@ def accept(cmd):
     """Time stamp within MAX_AGE_MS and a nonce not seen before (replay protection)."""
     now = time.time() * 1000
     ts, n = cmd.get("ts"), str(cmd.get("n", ""))
-    if not isinstance(ts, (int, float)) or abs(now - ts) > MAX_AGE_MS or not 8 <= len(n) <= 64:
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts) \
+            or abs(now - ts) > MAX_AGE_MS or not 8 <= len(n) <= 64:
         return False
+    mono = time.monotonic() * 1000
     with _lock:
         seen = _state["nonces"]
-        for k in [k for k, t in seen.items() if now - t > 2 * MAX_AGE_MS]:
+        for k in [k for k, t in seen.items() if mono - t > 2 * MAX_AGE_MS]:
             del seen[k]
         if n in seen:
             return False
-        seen[n] = now
+        seen[n] = mono
     return True
 
 
@@ -180,18 +183,24 @@ def run_command(api, cmd):
     if c not in COMMANDS:
         return "unknown command"
     if c == "watch":
-        _state["watch_until"] = time.time() + WATCH_S
-        _state["last_sig"] = None                 # send the current status now
+        with _lock:
+            _state["watch_until"] = time.time() + WATCH_S
+            _state["watch_mono"] = time.monotonic() + WATCH_S
+            _state["last_sig"] = None             # send the current status now
         _kick.set()
         return "watching"
     if c == "thumb":                              # a phone without this picture yet (new phone, cleared cache)
-        _state["sent"] = []
-        _state["last_sig"] = None
+        with _lock:
+            _state["sent"] = []
+            _state["last_sig"] = None
         _kick.set()
         return "sending the picture again"
     if c == "brightness":
         try:
-            pct = max(1, min(100, int(cmd.get("v"))))
+            v = cmd.get("v")
+            if isinstance(v, bool):
+                raise ValueError
+            pct = max(1, min(100, int(v)))
         except (TypeError, ValueError):
             return "brightness: 1-100"
         result = api("setBrightness", value=round(pct * 255 / 100))
@@ -199,7 +208,7 @@ def run_command(api, cmd):
         result = api("autoBrightness", value="on" if cmd.get("v") is True else "off")
     elif c == "interval":                         # seconds per picture (0 = the gallery's), or "keep"
         v = cmd.get("v")
-        if v != "keep" and not (isinstance(v, int) and 0 <= v <= 7 * 86400):
+        if v != "keep" and not (isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 7 * 86400):
             return "interval: seconds or keep"
         result = api("interval", value=str(v))
     elif c == "shuffle":
@@ -217,7 +226,8 @@ def run_command(api, cmd):
     elif c == "sheet":                            # the small pictures of one album, sent as one message
         if not isinstance(cmd.get("v"), str) or len(cmd["v"]) > 120:
             return "sheet: an album name"
-        _state["sheet"] = cmd["v"]
+        with _lock:
+            _state["sheet"] = cmd["v"]
         _kick.set()
         return "sheet requested"
     elif c == "albums":                           # which albums play: a list of album names, empty = all
@@ -237,7 +247,8 @@ def publish(c, direction, obj):
     if len(body) > 3500:                         # with its small picture: over ntfy's 4 kB message limit
         headers["Filename"] = "s.json"
     req = urllib.request.Request("%s/%s-s" % (c["server"], c["topic"]), data=body, method="PUT", headers=headers)
-    urllib.request.urlopen(req, timeout=30).read()
+    with urllib.request.urlopen(req, timeout=30) as r:
+        r.read()
 
 
 def file_thumb(showing, width=240):
@@ -276,11 +287,13 @@ def status_loop(c, api, shot, stop):
     before from its own memory, at once), and the small screenshot only the first time a picture is shown."""
     fast_until, last_psig, last_full = 0.0, None, 0.0
     while not stop.is_set():
-        now = time.time()
+        now = time.monotonic()
         psig = player_sig()
         # the full status (it asks the agent) only when the player changed, after a command, or every 2 s
         due = psig != last_psig or now - last_full >= 2
-        if now < _state["watch_until"] and due:
+        with _lock:
+            watching = now < _state["watch_mono"]
+        if watching and due:
             last_psig, last_full = psig, now
             try:
                 st = api("status", raw=True) or {}
@@ -288,7 +301,9 @@ def status_loop(c, api, shot, stop):
                 sig = json.dumps([showing.get("id"), showing.get("title"), st.get("screenOn"), st.get("wanted"),
                                   st.get("auto"), st.get("albumsOn"), [a.get("count") for a in st.get("albums") or []],
                                   st.get("interval"), st.get("shuffle"), st.get("titles"), st.get("edges")])
-                if sig != _state["last_sig"]:
+                with _lock:
+                    last_sig = _state["last_sig"]
+                if sig != last_sig:
                     pid = str(showing.get("id") or "")
                     info = {"id": pid, "title": showing.get("title") or "", "type": showing.get("showing") or showing.get("type") or "",
                             "screenOn": st.get("screenOn"),
@@ -299,24 +314,34 @@ def status_loop(c, api, shot, stop):
                             "albumsOn": st.get("albumsOn") or [], "interval": st.get("interval"),
                             "shuffle": st.get("shuffle"), "titles": st.get("titles"), "edges": st.get("edges")}
                     publish(c, "s", dict(info, ts=int(time.time() * 1000), thumb=None))
-                    if pid and pid not in _state["sent"] and st.get("screenOn") is not False:
+                    with _lock:
+                        already_sent = pid in _state["sent"]
+                    if pid and not already_sent and st.get("screenOn") is not False:
                         try:
                             raw = file_thumb(showing)
                             if raw is None:
                                 stop.wait(1.2)    # a screenshot: let the cross-fade finish first
+                                if stop.is_set():
+                                    return
                                 raw = shot(240)
                             thumb = base64.b64encode(raw).decode()
                         except Exception:  # noqa: BLE001 - no picture: the title alone was enough
                             thumb = None
                         if thumb:
                             publish(c, "s", dict(info, ts=int(time.time() * 1000), thumb=thumb))
-                            _state["sent"] = (_state["sent"] + [pid])[-SENT_MAX:]
-                    _state["last_sig"] = sig
+                            with _lock:
+                                _state["sent"] = (_state["sent"] + [pid])[-SENT_MAX:]
+                    with _lock:
+                        _state["last_sig"] = sig
             except Exception as e:  # noqa: BLE001 - offline or ntfy busy: try again
                 log("status:", e)
-                time.sleep(10)
-        if _state.get("sheet") is not None and time.time() < _state["watch_until"]:
-            album, _state["sheet"] = _state["sheet"], None
+                if stop.wait(10):
+                    return
+        with _lock:
+            album = _state.get("sheet") if time.monotonic() < _state["watch_mono"] else None
+            if album is not None:
+                _state["sheet"] = None
+        if album is not None:
             try:
                 sh = api("albumSheet", raw=True, album=album)
                 if sh.get("img"):
@@ -325,9 +350,9 @@ def status_loop(c, api, shot, stop):
                                      "img": sh["img"]})
             except Exception as e:  # noqa: BLE001 - the browser shows "try again"
                 log("sheet:", e)
-        if _kick.wait(0.2 if time.time() < fast_until else 2):
+        if _kick.wait(0.2 if time.monotonic() < fast_until else 2):
             _kick.clear()
-            fast_until = time.time() + FAST_S     # a command: watch the player closely for a few seconds
+            fast_until = time.monotonic() + FAST_S  # a command: watch the player closely for a few seconds
             last_full = 0.0
         if stop.is_set():
             return
@@ -374,11 +399,17 @@ def restart():
         if _state["stop"]:
             _state["stop"].set()
         _state["stop"] = None
+        _state["sent"] = []
+        _state["last_sig"] = None
+        _state["sheet"] = None
+        _state["watch_until"] = 0.0
+        _state["watch_mono"] = 0.0
         c = load()
         if not c or not _api:
             return
         stop = threading.Event()
         _state["stop"] = stop
+    _kick.set()
     threading.Thread(target=command_loop, args=(c, _api, stop), daemon=True).start()
     threading.Thread(target=status_loop, args=(c, _api, _shot, stop), daemon=True).start()
     log("on (%s)" % c["server"])
@@ -395,5 +426,7 @@ def info():
     c = load()
     if not c:
         return {"paired": False}
+    with _lock:
+        watching = time.monotonic() < _state["watch_mono"]
     return {"paired": True, "server": c["server"], "token": bool(c.get("token")), "link": link(c),
-            "watching": time.time() < _state["watch_until"]}
+            "watching": watching}

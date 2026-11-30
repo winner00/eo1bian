@@ -52,20 +52,25 @@ def build_image(src, dst):
             im.seek(0)
         icc = im.info.get("icc_profile")
         im = ImageOps.exif_transpose(im) or im
+        alpha = None
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            im = rgba.convert("RGB")
+        else:
+            im = im.convert("RGB")
         if icc:
             try:
                 import io
                 from PIL import ImageCms
-                im = ImageCms.profileToProfile(im.convert("RGB"), ImageCms.ImageCmsProfile(io.BytesIO(icc)),
+                im = ImageCms.profileToProfile(im, ImageCms.ImageCmsProfile(io.BytesIO(icc)),
                                                ImageCms.createProfile("sRGB"), outputMode="RGB")
             except Exception:  # noqa: BLE001 - a broken profile: keep the pixels
                 pass
-        if im.mode in ("RGBA", "LA", "P"):
-            im = im.convert("RGBA")
+        if alpha is not None:
             bg = Image.new("RGB", im.size, (0, 0, 0))
-            bg.paste(im, mask=im.getchannel("A"))
+            bg.paste(im, mask=alpha)
             im = bg
-        im = im.convert("RGB")
         w, h = im.size
         s = min(W / w, H / h)
         tw, th = max(1, round(w * s)), max(1, round(h * s))
@@ -91,7 +96,6 @@ def build_video(src, dst, poster):
     w, h, dur, fps = probe(src)
     if not w or not h:
         raise RuntimeError("no video stream")
-    portrait = h > w
     fps_out = 30 if not fps or fps > 30 else max(10, round(fps))
     loops = max(0, math.ceil(MIN_LOOP_S / dur) - 1) if 0 < dur < MIN_LOOP_S else 0
     # the EO1 hangs in portrait: every video is turned 90 deg clockwise into the panel's raw landscape frame
@@ -110,18 +114,25 @@ def build_video(src, dst, poster):
     os.replace(dst + ".tmp.mp4", dst)
     # poster: the first frame in viewing orientation (the frame shows it if the video cannot play)
     vf = ["transpose=2"] + [f"scale=w='min({W},iw)':h='min({H},ih)':force_original_aspect_ratio=decrease"]
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-i", dst, "-frames:v", "1", "-vf", ",".join(vf),
-                    "-q:v", "3", poster + ".tmp.jpg"], capture_output=True, timeout=300)
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-i", dst, "-frames:v", "1", "-vf", ",".join(vf),
+                        "-q:v", "3", poster + ".tmp.jpg"], capture_output=True, text=True, timeout=300)
+    if r.returncode or not os.path.exists(poster + ".tmp.jpg"):
+        raise RuntimeError("poster failed: " + r.stderr[-300:])
     os.replace(poster + ".tmp.jpg", poster)
 
 
 def main(repo, out):
     cfg = {}
     if os.path.exists(os.path.join(repo, "gallery.json")):
-        cfg = json.load(open(os.path.join(repo, "gallery.json"), encoding="utf-8"))
+        with open(os.path.join(repo, "gallery.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
     prev = {}
     if os.path.exists(os.path.join(out, "manifest.json")):
-        prev = {it["source"]: it for it in json.load(open(os.path.join(out, "manifest.json"))).get("items", [])}
+        try:
+            with open(os.path.join(out, "manifest.json"), encoding="utf-8") as f:
+                prev = {it["source"]: it for it in json.load(f).get("items", [])}
+        except (OSError, ValueError):
+            prev = {}
     os.makedirs(os.path.join(out, "img"), exist_ok=True)
     os.makedirs(os.path.join(out, "vid"), exist_ok=True)
     items, keep, failed = [], set(), []
@@ -129,7 +140,8 @@ def main(repo, out):
     hidden = set(cfg.get("hidden", []))         # files kept in the repository but not shown on the frame
     for folder in ("images", "videos"):
         base = os.path.join(repo, folder)
-        for root, _, files in os.walk(base):
+        for root, dirs, files in os.walk(base):
+            dirs.sort()
             for name in sorted(files):
                 src = os.path.join(root, name)
                 rel = os.path.relpath(src, repo).replace(os.sep, "/")
@@ -149,7 +161,9 @@ def main(repo, out):
                 else:
                     it["file"] = f"img/{key}.jpg"
                 old = prev.get(rel)
-                up_to_date = old and old.get("src_sha256") == src_sha and os.path.exists(os.path.join(out, it["file"]))
+                up_to_date = (old and old.get("src_sha256") == src_sha
+                              and os.path.exists(os.path.join(out, it["file"]))
+                              and (not video or os.path.exists(os.path.join(out, it["poster"]))))
                 try:
                     if not up_to_date:
                         print("build", rel, flush=True)
@@ -172,6 +186,7 @@ def main(repo, out):
                 os.remove(os.path.join(out, folder, name))
     manifest = {"version": 1, "built": int(time.time()),
                 "settings": {"shuffle": bool(cfg.get("shuffle", True)), "transition": float(cfg.get("transition", 3)),
+                             "image_duration": int(cfg.get("image_duration") or 60),
                              "night": cfg.get("night"), "night_max": cfg.get("night_max"),
                              "albums": list(cfg.get("albums") or [])},
                 "items": items, "failed": failed}

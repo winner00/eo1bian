@@ -187,8 +187,8 @@ class Gallery:
         self.dir = gallery_dir()
         path = os.path.join(self.dir, "manifest.json")
         upath = os.path.join(UPLOADS, "index.json")
-        m = tuple(os.path.getmtime(x) if os.path.exists(x) else 0 for x in (path, upath, HIDDEN, SETTINGS))
-        if m[:2] == (0, 0):
+        m = (self.dir,) + tuple(os.path.getmtime(x) if os.path.exists(x) else 0 for x in (path, upath, HIDDEN, SETTINGS))
+        if m[1:3] == (0, 0):
             self.items = []
             return False
         if m != self.mtime:
@@ -231,9 +231,9 @@ class Gallery:
                         log("albums %s match no pictures: playing everything instead" % (chosen,))
             ids = [it["id"] for it in self.items]
             shuffle = self.shuffle()
-            # a new order when the pictures are not the same set any more (pictures added too, not only removed)
-            # or shuffle was switched; the picture on screen keeps its place when it is still there
-            if set(self.order) != set(ids) or shuffle != getattr(self, "shuffled", None):
+            # a new order when the pictures changed, shuffle was switched, or non-shuffle order changed
+            if set(self.order) != set(ids) or shuffle != getattr(self, "shuffled", None) \
+                    or (not shuffle and self.order != ids):
                 current = self.order[self.pos % len(self.order)] if self.order else None
                 self.order = ids[:]
                 if shuffle:
@@ -241,9 +241,12 @@ class Gallery:
                     random.shuffle(self.order)
                 self.shuffled = shuffle
                 if current in self.order:
-                    self.order.remove(current)
-                    self.order.insert(0, current)
-                    self.pos = 0
+                    if shuffle:
+                        self.order.remove(current)
+                        self.order.insert(0, current)
+                        self.pos = 0
+                    else:
+                        self.pos = self.order.index(current)
                 else:
                     self.pos, self.started = 0, 0.0
         return bool(self.items)
@@ -258,7 +261,7 @@ class Gallery:
             return None
         byid = {it["id"]: it for it in self.items}
         self.order = [i for i in self.order if i in byid] or list(byid)
-        now = time.time()
+        now = time.monotonic()
         step = 0
         try:                                       # next / prev / show:<id> from the control page or the remote
             c = open(PLAYER_CMD).read().strip()
@@ -306,7 +309,8 @@ def card(title, lines, qrs=()):
     """A full-screen message picture (portrait 1080x1920): a title, lines of text, and QR codes with captions,
     for the setup Wi-Fi, a fresh connection and an EO1 with nothing to show yet."""
     from PIL import ImageDraw, ImageFont
-    sys.path.insert(0, "/usr/local/lib/eo1")
+    if "/usr/local/lib/eo1" not in sys.path:
+        sys.path.insert(0, "/usr/local/lib/eo1")
     import qrcodegen
     w, h = 1080, 1920
     im = Image.new("RGB", (w, h), (20, 17, 15))
@@ -344,6 +348,9 @@ def card(title, lines, qrs=()):
             y += 50
         y += 40
     return im
+
+
+_done_seen = {}
 
 
 def setup_message():
@@ -386,18 +393,23 @@ def setup_message():
         pass
     try:
         st = json.load(open("/run/eo1-setup-done.json"))
-        if time.time() - st["at"] < 90:
+        at = st["at"]
+        seen = _done_seen.setdefault(at, time.monotonic())
+        if len(_done_seen) > 8:
+            _done_seen.clear()
+            _done_seen[at] = seen
+        if time.monotonic() - seen < 90:
             head = ["to " + st["ssid"], ""] if st.get("ssid") and not st.get("title") else []
-            return ("done|%s" % st["at"], card(st.get("title") or "Connected",
-                                               head + ["Open on your phone:" if st.get("title") else "Control this EO1 at",
-                                                       st["url"].replace("http://", "")]
-                                               + ([] if st.get("title") else ["", "(mobile data can go back on now)"]),
-                                               [(st["url"] + "#token=" + conf().get("token", "eo1"),
-                                                 "scan to open the control page")]))
+            return ("done|%s" % at, card(st.get("title") or "Connected",
+                                         head + ["Open on your phone:" if st.get("title") else "Control this EO1 at",
+                                                 st["url"].replace("http://", "")]
+                                         + ([] if st.get("title") else ["", "(mobile data can go back on now)"]),
+                                         [(st["url"] + "#token=" + conf().get("token", "eo1"),
+                                           "scan to open the control page")]))
         if not st.get("title") and not st.get("welcomeDone"):
             # after the first setup: the plain EO1bian picture until the owner does something on the control page
             # (agent end_welcome), also when there are pictures already (no QR code: the phone is there by now)
-            return ("welcome|%s" % st["at"], welcome(""))
+            return ("welcome|%s" % at, welcome(""))
     except (OSError, ValueError, KeyError):
         pass
     return None
@@ -421,7 +433,8 @@ def welcome(ip):
     if not url:
         return im
     from PIL import ImageDraw, ImageFont
-    sys.path.insert(0, "/usr/local/lib/eo1")
+    if "/usr/local/lib/eo1" not in sys.path:
+        sys.path.insert(0, "/usr/local/lib/eo1")
     import qrcodegen
     band = Image.new("L", (1, 256))
     for yy in range(256):                                  # transparent at the top, ~80 % black at the bottom
@@ -477,6 +490,9 @@ def notify(msg):
         pass
 
 
+_fb_lock = threading.Lock()
+
+
 def fb_write(im):
     """The picture on screen also into fb0 (imx-drm's fbdev, RGB565), in the background: fb0 is what the panel
     shows for a moment whenever eo1-layers is restarted (player restart, watchdog). Without this it showed
@@ -484,8 +500,9 @@ def fb_write(im):
     def run():
         try:
             data = im.convert("BGR;16").tobytes()
-            with open("/dev/fb0", "r+b") as f:
-                f.write(data)
+            with _fb_lock:
+                with open("/dev/fb0", "r+b") as f:
+                    f.write(data)
         except Exception:  # noqa: BLE001 - cosmetic
             pass
     threading.Thread(target=run, daemon=True).start()
@@ -539,11 +556,24 @@ class Panel:
             f.write(im.tobytes("raw", "BGRX"))
         return path
 
+    def _readline_timeout(self, timeout):
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.proc.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            return None
+        return (out[0] if out else "").strip()
+
     def start(self):
         if self.proc and self.proc.poll() is None:
             return
         self.proc = subprocess.Popen([LAYERS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-        line = self.proc.stdout.readline().strip()
+        line = self._readline_timeout(15)
+        if line is None:
+            log("eo1-layers did not start in 15 s: killing it")
+            self.stop()
+            return
         log("eo1-layers:", line or "did not start")
         if self.current is not None:     # restarted: put back what was on screen, no fade
             kind, what = self.current
@@ -557,25 +587,35 @@ class Panel:
                 self.proc.wait(5)
             except Exception:  # noqa: BLE001
                 self.proc.kill()
+                try:
+                    self.proc.wait(5)
+                except Exception:  # noqa: BLE001
+                    pass
+        elif self.proc:
+            try:
+                self.proc.wait(1)
+            except Exception:  # noqa: BLE001
+                pass
         self.proc = None
 
     def _cmd(self, line, timeout=60):
         """one command, one reply - with a timeout, so a hung eo1-layers cannot hang the player"""
         self.proc.stdin.write(line + "\n")
         self.proc.stdin.flush()
-        out = []
-        t = threading.Thread(target=lambda: out.append(self.proc.stdout.readline()), daemon=True)
-        t.start()
-        t.join(timeout)
-        if t.is_alive():
+        reply = self._readline_timeout(timeout)
+        if reply is None:
             log("eo1-layers did not answer in %d s: restarting it" % timeout)
-            self.proc.kill()
+            self.stop()
             return ""
-        return (out[0] if out else "").strip()
+        return reply
 
     def _send(self, kind, what, arg, fade_s):
         with self.lock:
             self.start()
+            if not self.proc:
+                return False
+            if kind == "image":
+                arg = self._raw(what)
             fade_ms = int(fade_s * 1000) if self.current is not None else 0
             try:
                 reply = self._cmd("%s %s %d" % (kind, arg, fade_ms))
@@ -595,7 +635,7 @@ class Panel:
 
     def show(self, im, fade_s):
         """Cross-fade from what is on screen to a picture (already in panel orientation)."""
-        if self._send("image", im, self._raw(im), fade_s):
+        if self._send("image", im, None, fade_s):
             fb_write(im)
             return True
         return False
@@ -611,7 +651,8 @@ class Player:
         self.base = c["server"].split("/frame")[0]
         self.panel = Panel(c.get("rotate", "270"))
         self.key = None
-        self.paused = None                 # time the screen went off: the slideshow waits until it is on again
+        self.paused = None                 # monotonic time the screen went off: slideshow waits until on again
+        self.stopping = False
         self.last_status = {}
         self.wake = threading.Event()
         self.black = Image.new("RGB", (PANEL_W, PANEL_H))
@@ -625,8 +666,8 @@ class Player:
         os.makedirs(CACHE_DIR, exist_ok=True)
 
     def _quit(self, *_):
-        self.panel.stop()
-        os._exit(0)
+        self.stopping = True
+        self.wake.set()
 
     def get(self, url, timeout=10):
         with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -772,92 +813,112 @@ class Player:
         except Exception as e:  # noqa: BLE001 - keep showing what is up, retry at the next poll
             log("could not show item", item.get("id"), e)
 
+    def _poll_state(self, source, fails, gallery, last_probe):
+        """Return (state, new_fails, new_last_probe). In source=auto, fall back to local gallery after 3 failures
+        and probe the LAN server every 60 s to seamlessly resume once it comes back."""
+        if source == "github":
+            st = gallery.state()
+            if st is None:
+                raise RuntimeError("no gallery on the frame yet")
+            return st, fails, last_probe
+        if source == "auto" and fails >= 3 and gallery.load():
+            now = time.monotonic()
+            if now - last_probe >= 60.0:
+                last_probe = now
+                try:
+                    st = json.loads(self.get(self.base + "/api/frame/state?scr=1080x1920", timeout=5))
+                    log("server is back")
+                    return st, 0, last_probe
+                except Exception:  # noqa: BLE001 - still offline: stay on the local gallery
+                    pass
+            st = gallery.state()
+            if st is None:
+                raise RuntimeError("no gallery on the frame yet")
+            return st, fails, last_probe
+        st = json.loads(self.get(self.base + "/api/frame/state?scr=1080x1920", timeout=8))
+        return st, 0, last_probe
+
     def run(self):
         try:
-            with open(LAST, "rb") as f:
-                self.panel.show(self.panel.to_panel(Image.open(io.BytesIO(f.read()))), 0)
-            log("last picture shown")
-        except Exception as e:  # noqa: BLE001
-            log("no last picture:", e)
-            self.panel.show(self.black, 0)
-        fails = 0
-        gallery = Gallery()
-        source = conf().get("source", "auto")
-        if not conf().get("server"):               # no server: the EO1's own gallery and uploads only
-            source = "github"
-        while True:
-            delay = 10.0
-            msg = setup_message()                  # the setup Wi-Fi or a fresh connection: say so on the screen
-            if msg:
-                if self.key != msg[0]:
-                    self.panel.show(self.panel.to_panel(msg[1]), 1.0)
-                    self.key = msg[0]
-                    self.status(showing="setup")
-                notify("WATCHDOG=1")
-                self.wake.wait(5)
-                self.wake.clear()
-                continue
-            if self.key and self.key.startswith(("setup|", "done|")):   # "welcome|" stays until there is art
-                self.key = None                    # back to the art
-            if screen_off():                       # paused while the screen is off (the agent wakes us on a change)
-                if not self.paused:
-                    self.paused = time.time()
-                    if (self.panel.current or ("",))[0] == "video":
-                        self.panel.show(self.black, 0)   # no video decoding in the dark; it restarts when on
-                        self.key = None
-                    self.status(**self.last_status)
-                    log("screen off: slideshow paused")
-                notify("WATCHDOG=1")
-                self.wake.wait(30)
-                self.wake.clear()
-                continue
-            if self.paused:                        # on again: the picture keeps the time it had left
-                if gallery.started:
-                    gallery.started += time.time() - self.paused
-                self.paused = None
-                self.status(**self.last_status)
-                log("screen on: slideshow resumed")
-            try:                                   # "refresh" (display settings changed): show the item again
-                if open(PLAYER_CMD).read().strip() == "refresh":
-                    os.remove(PLAYER_CMD)
-                    self.key = None
-            except OSError:
-                pass
             try:
-                if source == "github" or (source == "auto" and fails >= 3 and gallery.load()):
-                    st = gallery.state()             # the frame's own slideshow (no server in use)
-                    if st is None:
-                        raise RuntimeError("no gallery on the frame yet")
-                    if source == "auto" and fails >= 3 and fails % 6 == 0:
-                        raise RuntimeError("checking whether the server is back")
-                else:
-                    st = json.loads(self.get(self.base + "/api/frame/state?scr=1080x1920", timeout=8))
-                    fails = 0
-                self.apply(st)
-                self.prefetch(st.get("next"))
-                delay = max(2.0, (st.get("poll_ms") or 10000) / 1000.0)
-                rem = st.get("remaining_ms")
-                if rem is not None and rem + 300 < delay * 1000:
-                    delay = max(1.0, (rem + 300) / 1000.0)
-            except Exception as e:  # noqa: BLE001 - server/Wi-Fi not there yet: keep the picture, retry
-                fails += 1
-                if fails == 3 and source == "auto" and gallery.load():
-                    log("server not reachable: playing the copy on the frame (%s)" % gallery.origin())
-                delay = 1.0 if uptime() < 90 or (fails >= 3 and gallery.items) else min(30.0, 2.0 * fails)
-                if fails in (1, 5) or fails % 30 == 0:
-                    log("server not reachable:", e)
-                if fails >= 6 and not gallery.items and uptime() > 60 and not (self.key or "").startswith("welcome"):
-                    try:                           # nothing at all to show: how to get started
-                        ip = subprocess.run(["sh", "-c", "ip -4 -o addr show wlan0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'"],
-                                            capture_output=True, text=True, timeout=5).stdout.strip()
-                        self.panel.show(self.panel.to_panel(welcome(ip)), 1.0)
-                        self.key = "welcome"
-                        self.status(showing="welcome")
-                    except Exception as e2:  # noqa: BLE001
-                        log("welcome card:", e2)
-            notify("WATCHDOG=1")
-            self.wake.wait(delay)
-            self.wake.clear()
+                with open(LAST, "rb") as f:
+                    self.panel.show(self.panel.to_panel(Image.open(io.BytesIO(f.read()))), 0)
+                log("last picture shown")
+            except Exception as e:  # noqa: BLE001
+                log("no last picture:", e)
+                self.panel.show(self.black, 0)
+            fails = 0
+            last_probe = 0.0
+            gallery = Gallery()
+            source = conf().get("source", "auto")
+            if not conf().get("server"):               # no server: the EO1's own gallery and uploads only
+                source = "github"
+            while not self.stopping:
+                self.wake.clear()
+                delay = 10.0
+                msg = setup_message()                  # the setup Wi-Fi or a fresh connection: say so on the screen
+                if msg:
+                    if self.key != msg[0]:
+                        self.panel.show(self.panel.to_panel(msg[1]), 1.0)
+                        self.key = msg[0]
+                        self.status(showing="setup")
+                    notify("WATCHDOG=1")
+                    self.wake.wait(5)
+                    continue
+                if self.key and self.key.startswith(("setup|", "done|")):   # "welcome|" stays until there is art
+                    self.key = None                    # back to the art
+                if screen_off():                       # paused while the screen is off (the agent wakes us on a change)
+                    if not self.paused:
+                        self.paused = time.monotonic()
+                        if (self.panel.current or ("",))[0] == "video":
+                            self.panel.show(self.black, 0)   # no video decoding in the dark; it restarts when on
+                            self.key = None
+                        self.status(**self.last_status)
+                        log("screen off: slideshow paused")
+                    notify("WATCHDOG=1")
+                    self.wake.wait(30)
+                    continue
+                if self.paused:                        # on again: the picture keeps the time it had left
+                    if gallery.started:
+                        gallery.started += time.monotonic() - self.paused
+                    self.paused = None
+                    self.status(**self.last_status)
+                    log("screen on: slideshow resumed")
+                try:                                   # "refresh" (display settings changed): show the item again
+                    if open(PLAYER_CMD).read().strip() == "refresh":
+                        os.remove(PLAYER_CMD)
+                        self.key = None
+                except OSError:
+                    pass
+                try:
+                    st, fails, last_probe = self._poll_state(source, fails, gallery, last_probe)
+                    self.apply(st)
+                    self.prefetch(st.get("next"))
+                    delay = max(2.0, (st.get("poll_ms") or 10000) / 1000.0)
+                    rem = st.get("remaining_ms")
+                    if rem is not None and rem + 300 < delay * 1000:
+                        delay = max(1.0, (rem + 300) / 1000.0)
+                except Exception as e:  # noqa: BLE001 - server/Wi-Fi not there yet: keep the picture, retry
+                    fails += 1
+                    if fails == 3 and source == "auto" and gallery.load():
+                        last_probe = time.monotonic()
+                        log("server not reachable: playing the copy on the frame (%s)" % gallery.origin())
+                    delay = 1.0 if uptime() < 90 or (fails >= 3 and gallery.items) else min(30.0, 2.0 * fails)
+                    if fails in (1, 5) or fails % 30 == 0:
+                        log("server not reachable:", e)
+                    if fails >= 6 and not gallery.items and uptime() > 60 and not (self.key or "").startswith("welcome"):
+                        try:                           # nothing at all to show: how to get started
+                            ip = subprocess.run(["sh", "-c", "ip -4 -o addr show wlan0 | sed -n 's/.*inet \\([0-9.]*\\).*/\\1/p'"],
+                                                capture_output=True, text=True, timeout=5).stdout.strip()
+                            self.panel.show(self.panel.to_panel(welcome(ip)), 1.0)
+                            self.key = "welcome"
+                            self.status(showing="welcome")
+                        except Exception as e2:  # noqa: BLE001
+                            log("welcome card:", e2)
+                notify("WATCHDOG=1")
+                self.wake.wait(delay)
+        finally:
+            self.panel.stop()
 
 
 if __name__ == "__main__":

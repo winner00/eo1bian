@@ -432,7 +432,8 @@ async function liveSend(cmd, quiet) {
   } catch (e) { liveBusy(null); if (!quiet) toast(e.message); }
 }
 function liveShow(st) {
-  if (!st || st.ts < liveLast) return;
+  if (!st) return;
+  if (st.ts < liveLast && liveLast - st.ts < 60000) return;
   liveLast = st.ts; liveSt = st;
   $('liveDot').classList.add('on'); $('liveState').textContent = 'live';
   $('liveTitle').textContent = st.title || (st.type ? st.type[0].toUpperCase() + st.type.slice(1) : 'Picture');

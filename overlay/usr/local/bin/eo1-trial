@@ -9,7 +9,19 @@ STICK=/media/eo1usb
 T="$STICK/trial"
 [ -f "$T/pending" ] || exit 0
 SERVER=$(sed -n 's/^server=//p' /etc/eo1/eo1.conf 2>/dev/null)
-HOST=$(echo "$SERVER" | sed -n 's#^[a-z]*://\([^/]*\).*#\1#p')
+ORIGIN=$(echo "$SERVER" | sed -n 's#^\(https\?://[^/]*\).*#\1#p')
+gw_ok() {
+	gw=$(ip route | awk '/^default/ {print $3; exit}')
+	[ -n "$gw" ] || return 1
+	ping -c1 -W2 "$gw" >/dev/null 2>&1 && return 0
+	ip neigh show to "$gw" 2>/dev/null | grep -qE 'REACHABLE|DELAY' && return 0
+	for p in 80 443 53; do
+		curl -s --connect-timeout 2 -m 2 -o /dev/null "http://$gw:$p/" 2>/dev/null
+		rc=$?
+		[ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 56 ] && return 0
+	done
+	return 1
+}
 shows() {  # the picture side is up: the native player names an item, or the kiosk browser has DevTools on 9222
 	if [ -e /run/eo1-player-native ]; then
 		systemctl -q is-active eo1-player && grep -q '"showing"' /run/eo1-player.json 2>/dev/null
@@ -20,9 +32,8 @@ shows() {  # the picture side is up: the native player names an item, or the kio
 i=0
 while [ $i -lt 36 ]; do
 	# accepted only when the server answers AND the picture side is up
-	if [ -n "$HOST" ] && curl -s -m 4 -o /dev/null "http://$HOST/healthz" && shows; then ok=1; break; fi
-	gw=$(ip route | awk '/^default/ {print $3; exit}')
-	if [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1 && [ $i -ge 24 ] && shows; then ok=1; break; fi
+	if [ -n "$ORIGIN" ] && curl -s -m 4 -o /dev/null "$ORIGIN/healthz" && shows; then ok=1; break; fi
+	if gw_ok && [ $i -ge 24 ] && shows; then ok=1; break; fi
 	sleep 5; i=$((i + 1))
 done
 if [ "${ok:-0}" = 1 ]; then

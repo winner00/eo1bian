@@ -82,17 +82,30 @@ def iw_scan():
     return sorted(nets.values(), key=lambda n: -(n["signal"] or 0))
 
 
+def write_json(path, data, mode=0o644):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
 def start(message=""):
     os.makedirs(DIR, mode=0o700, exist_ok=True)
     if ap_pid():
-        st = json.load(open(STATE))
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            st = {}
         st["message"] = message
-        json.dump(st, open(STATE, "w"))
+        write_json(STATE, st, 0o644)
         poke_player()
         return
     # the networks around, for the setup page (an access point cannot scan)
     nets = []
-    if not os.path.exists("/run/eo1-nm-on"):
+    was_nm = os.path.exists("/run/eo1-nm-on")
+    if not was_nm:
         try:
             nets = wifi.scan()
         except Exception:  # noqa: BLE001
@@ -100,13 +113,20 @@ def start(message=""):
     if not nets:
         sh("ip", "link", "set", IFACE, "up")
         nets = iw_scan()
-    json.dump(nets, open(DIR + "/scan.json", "w"))
+    write_json(DIR + "/scan.json", nets, 0o600)
     mac = open("/sys/class/net/%s/address" % IFACE).read().strip().replace(":", "")
     ssid = "EO1-setup-" + mac[-4:].upper()
     code = "%08d" % random.SystemRandom().randrange(10 ** 8)
     sh("systemctl", "stop", "NetworkManager.service", "wpa_supplicant@wlan0.service")
-    with open(DIR + "/wpa.conf", "w") as f:
-        os.chmod(DIR + "/wpa.conf", 0o600)
+    if was_nm:
+        # systemd-networkd has ConditionPathExists=!/run/eo1-nm-on; clear it while AP mode uses networkd's DHCPServer
+        open(DIR + "/was-nm", "w").close()
+        try:
+            os.unlink("/run/eo1-nm-on")
+        except OSError:
+            pass
+    fd = os.open(DIR + "/wpa.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write("ctrl_interface=DIR=%s/ctrl\nap_scan=2\nnetwork={\n\tssid=\"%s\"\n\tmode=2\n\tfrequency=2437\n"
                 "\tkey_mgmt=WPA-PSK\n\tproto=RSN\n\tpairwise=CCMP\n\tgroup=CCMP\n\tpsk=\"%s\"\n}\n" % (DIR, ssid, code))
     os.makedirs(os.path.dirname(NETFILE), exist_ok=True)
@@ -114,30 +134,59 @@ def start(message=""):
         f.write("[Match]\nName=%s\n\n[Network]\nAddress=%s/24\nDHCPServer=yes\nIPv6AcceptRA=no\n"
                 "LinkLocalAddressing=no\n\n[DHCPServer]\nPoolOffset=10\nPoolSize=40\nEmitDNS=no\nEmitRouter=no\n" % (IFACE, ADDR))
     sh("ip", "addr", "flush", "dev", IFACE)
-    sh("/sbin/wpa_supplicant", "-B", "-D", "nl80211", "-i", IFACE, "-c", DIR + "/wpa.conf", "-P", DIR + "/wpa.pid")
+    rc = sh("/sbin/wpa_supplicant", "-B", "-D", "nl80211", "-i", IFACE, "-c", DIR + "/wpa.conf", "-P", DIR + "/wpa.pid")
+    if rc != 0:
+        try:
+            os.unlink(NETFILE)
+        except OSError:
+            pass
+        sys.stderr.write("eo1-setup-ap: wpa_supplicant failed (exit %d)\n" % rc)
+        return
+    sh("systemctl", "start", "systemd-networkd.service")
     sh("networkctl", "reload")
     sh("networkctl", "reconfigure", IFACE)
     url = "http://%s:2324/setup" % ADDR
-    json.dump({"ssid": ssid, "code": code, "url": url, "message": message, "since": time.time()}, open(STATE, "w"))
-    os.chmod(STATE, 0o644)
+    write_json(STATE, {"ssid": ssid, "code": code, "url": url, "message": message, "since": time.time()}, 0o644)
     poke_player()
 
 
 def stop():
     pid = ap_pid()
     if pid:
-        os.kill(pid, signal.SIGTERM)
-        time.sleep(1)
-    for p in (NETFILE, STATE):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    for p in (DIR + "/wpa.pid", NETFILE, STATE):
         try:
             os.unlink(p)
         except OSError:
             pass
     sh("ip", "addr", "flush", "dev", IFACE)
-    sh("networkctl", "reload")
+    if os.path.exists(DIR + "/was-nm"):
+        try:
+            os.unlink(DIR + "/was-nm")
+        except OSError:
+            pass
+        open("/run/eo1-nm-on", "w").close()
     if os.path.exists("/run/eo1-nm-on"):
+        sh("systemctl", "stop", "systemd-networkd.service")
         sh("systemctl", "start", "NetworkManager.service")
     else:
+        sh("systemctl", "start", "systemd-networkd.service")
+        sh("networkctl", "reload")
         sh("systemctl", "restart", "wpa_supplicant@wlan0.service")
         sh("networkctl", "reconfigure", IFACE)
     poke_player()
@@ -146,16 +195,18 @@ def stop():
 def try_network(ssid):
     """After the setup page saved a network: leave the access point and see whether it connects."""
     time.sleep(3)                                  # let the setup page get its answer first
-    if os.path.exists("/run/eo1-nm-on"):        # the saved network is now in wpa_supplicant's config
-        os.unlink("/run/eo1-nm-on")
-        sh("systemctl", "stop", "NetworkManager.service")
+    for flag in ("/run/eo1-nm-on", DIR + "/was-nm"):  # the saved network is now in wpa_supplicant's config
+        try:
+            os.unlink(flag)
+        except OSError:
+            pass
+    sh("systemctl", "stop", "NetworkManager.service")
     stop()
     for _ in range(45):
         time.sleep(1)
         st = wifi.status() if not os.path.exists("/run/eo1-nm-on") else {}
         if st.get("connected") and st.get("ip"):
-            json.dump({"ssid": ssid, "ip": st["ip"], "url": "http://%s:2324/" % st["ip"], "at": time.time()},
-                      open(DONE, "w"))
+            write_json(DONE, {"ssid": ssid, "ip": st["ip"], "url": "http://%s:2324/" % st["ip"], "at": time.time()}, 0o644)
             poke_player()
             return
     start("Could not join %s - check the password and try again" % ssid)
