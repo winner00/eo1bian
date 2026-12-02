@@ -20,33 +20,56 @@
   @font-face { font-family: "EO Jost"; src: url(/fonts/Jost-Medium.ttf); font-display: swap; }
   @font-face { font-family: "EO Fraunces"; src: url(/fonts/Fraunces-Soft.ttf); font-display: swap; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
-         padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)); }
+         padding: max(12px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom)); }
   main { max-width: 520px; margin: 0 auto; display: grid; gap: 14px; }
-  header { display: flex; align-items: baseline; justify-content: space-between; }
+  header { display: flex; align-items: baseline; justify-content: space-between; padding: 2px 2px 0; }
   h1 { font-size: 22px; margin: 0; letter-spacing: .02em; }
   .muted { color: var(--dim); font-size: 13px; }
+  .tabs { position: sticky; top: 0; z-index: 5; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+          padding: 6px; margin: 0 -2px; border-radius: 14px; border: 1px solid var(--line);
+          background: rgba(20, 17, 15, .90); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+  .tabs button { min-height: 40px; padding: 8px 6px; font-size: 14px; font-weight: 600; border: 1px solid transparent;
+                 background: transparent; color: var(--dim); border-radius: 10px; position: relative; }
+  .tabs button.active { background: #2d251f; color: var(--text); border-color: rgba(240, 162, 74, .45); }
+  .tabs button .badge { font-size: 11px; font-weight: 500; color: var(--dim); margin-left: 3px; }
+  .tabs button.active .badge { color: var(--accent); }
+  .tabs button .dot { display: none; position: absolute; top: 7px; right: 7px; width: 7px; height: 7px;
+                      border-radius: 999px; background: var(--ok); }
+  .tabs button.has-dot .dot { display: block; }
+  .tabpane { display: none; gap: 14px; }
+  .tabpane.active { display: grid; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; display: grid; gap: 12px; }
+  .sep { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 10px; }
+  details.fold { padding: 0; gap: 0; }
+  details.fold > summary { list-style: none; cursor: pointer; padding: 14px; display: flex; align-items: center;
+                           justify-content: space-between; gap: 10px; font-weight: 600; user-select: none; }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary .fold-r { display: flex; align-items: center; gap: 8px; }
+  details.fold > summary .chev { color: var(--dim); font-size: 12px; transition: transform .15s; }
+  details.fold[open] > summary .chev { transform: rotate(90deg); }
+  details.fold .fold-body { padding: 0 14px 14px; display: grid; gap: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
   .now { display: grid; grid-template-columns: 96px 1fr; gap: 14px; align-items: center; }
   .now img { width: 96px; aspect-ratio: 9/16; object-fit: cover; border-radius: 10px; background: #000; }
   .now .title { font-weight: 600; font-size: 17px; }
   .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   button, .file { appearance: none; border: 1px solid var(--line); background: #2a231e; color: var(--text); border-radius: 12px;
-                  padding: 14px 10px; font: inherit; font-weight: 600; min-height: 52px; cursor: pointer; text-align: center; }
+                  padding: 13px 10px; font: inherit; font-weight: 600; min-height: 48px; cursor: pointer; text-align: center;
+                  transition: background .12s, border-color .12s; }
   button:active, .file:active { transform: scale(.98); }
   button.primary, .file { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-  button.on { outline: 2px solid var(--accent); }
+  button.on { background: rgba(240, 162, 74, .16); border-color: rgba(240, 162, 74, .65); color: #f8c88c; outline: none; }
+  button.ghost { background: transparent; border-color: var(--line); color: var(--dim); font-weight: 500; }
   button.update { background: var(--ok); color: #0f1d10; border-color: var(--ok); }
   .card.has-update { border-color: var(--ok); }
   input[type=range] { width: 100%; accent-color: var(--accent); height: 32px; }
-  label.line { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  label.line { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-weight: 600; }
+  label.line .muted { font-weight: 400; }
   .switch { display: flex; gap: 8px; }
-  .switch button { flex: 1; min-height: 44px; padding: 10px; font-weight: 500; }
+  .switch button { flex: 1; min-height: 42px; padding: 9px 8px; font-weight: 500; font-size: 14px; }
   .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .thumb { position: relative; }
+  .thumb { position: relative; cursor: pointer; }
   .thumb img { width: 100%; aspect-ratio: 9/16; object-fit: cover; border-radius: 8px; display: block; background: #000; }
-  .thumb button { position: absolute; top: 6px; right: 6px; min-height: 0; padding: 4px 9px; border-radius: 999px;
-                  background: rgba(0,0,0,.65); color: #fff; border: 0; font-size: 14px; }
   .file input { display: none; }
   .now img { cursor: zoom-in; }
   #big { position: fixed; inset: 0; background: #000; display: none; align-items: center; justify-content: center;
@@ -64,11 +87,11 @@
   .range { display: grid; grid-template-columns: 74px 1fr 52px; align-items: center; gap: 8px; font-size: 14px; }
   .range span:last-child { text-align: right; color: var(--dim); }
   .times { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 15px; }
-  .text-in { width: 100%; background: #2a231e; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 12px; font: inherit; }
+  .text-in { width: 100%; background: #2a231e; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; font: inherit; }
   .times input[type=time] { background: #2a231e; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px; font: inherit; }
   select { background: #2a231e; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 10px; font: inherit; width: 100%; }
   #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #000; color: #fff; padding: 10px 16px;
-           border-radius: 999px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; }
+           border-radius: 999px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; z-index: 30; }
   #toast.show { opacity: .92; }
   .status { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 14px; }
   .status dt { color: var(--dim); }
@@ -77,7 +100,7 @@
   .sheet button { position: relative; aspect-ratio: 9/16; min-height: 0; padding: 0; border-radius: 8px;
                   background-repeat: no-repeat; background-origin: padding-box; background-clip: padding-box;
                   background-color: #14110f; border: 2px solid transparent; overflow: hidden; }
-  .sheet button.on, .sheet button.pick { border-color: var(--accent); }
+  .sheet button.on, .sheet button.pick { border-color: var(--accent); background-color: #14110f; }
   .sheet button.pick::after { content: ""; position: absolute; inset: 0; margin: auto; width: 26px; height: 26px;
                               border-radius: 50%; border: 3px solid rgba(255,255,255,.3); border-top-color: #fff;
                               animation: sheetspin .8s linear infinite; }
@@ -89,7 +112,6 @@
   .dropzone.over { border-color: var(--accent); background: rgba(240,162,74,.10); }
   .prog { height: 6px; background: #2a231e; border-radius: 999px; overflow: hidden; display: none; }
   .prog i { display: block; height: 100%; width: 0%; background: var(--accent); transition: width .2s; }
-  .thumb { cursor: pointer; }
   .thumb .up-cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 6px 5px; font-size: 11px;
                    color: #fff; background: linear-gradient(transparent, rgba(0,0,0,.78)); border-radius: 0 0 8px 8px;
                    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
@@ -120,6 +142,13 @@
 <main>
   <header><h1>EO1</h1><span class="muted" id="clock"></span></header>
 
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button id="tab-play" role="tab" onclick="setTab('play')">Play</button>
+    <button id="tab-photos" role="tab" onclick="setTab('photos')">Photos<span class="badge" id="photosbadge"></span></button>
+    <button id="tab-display" role="tab" onclick="setTab('display')">Display</button>
+    <button id="tab-system" role="tab" onclick="setTab('system')">System<span class="dot"></span></button>
+  </nav>
+
   <section class="card" id="installcard" style="display:none;border-color:var(--accent)">
     <label class="line"><span>Recommended: install on this EO1</span><span class="muted">from the USB stick</span></label>
     <div>Copies EO1bian to the EO1's own memory: faster start, and you can remove the stick.</div>
@@ -135,290 +164,320 @@
 
   <section class="card has-update" id="updtop" style="display:none">
     <label class="line"><span>New EO1bian version</span><span class="muted" id="updtopver"></span></label>
-    <div class="muted" style="margin-bottom:10px">Your pictures and settings stay. If the new version does not start,
+    <div class="muted">Your pictures and settings stay. If the new version does not start,
       the EO1 goes back to this one by itself.</div>
     <button class="update" onclick="checkUpdate()" id="updtopbtn">Install</button>
   </section>
 
-  <section class="card now">
-    <img id="shot" alt="" onclick="openBig()">
-    <div>
-      <div class="muted">Now showing</div>
-      <div class="title" id="title">…</div>
-      <div class="muted" id="source"></div>
-      <button id="hidebtn" style="margin-top:10px;min-height:40px;padding:8px 12px;font-weight:500" onclick="hideNow()">Hide this</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="row4">
-      <button onclick="cmd('prev')">◀ Prev</button>
-      <button id="pinbtn" onclick="togglePin()">Hold</button>
-      <button id="screenbtn" onclick="toggleScreen()">Screen</button>
-      <button onclick="cmd('next')">Next ▶</button>
-    </div>
-  </section>
-
-  <section class="card" id="livecard">
-    <label class="line"><span>Live from anywhere</span><span class="muted" id="livestate"></span></label>
-    <div id="liveoff">
-      <div style="font-size:17px;font-weight:600;margin-bottom:6px">Use your EO1 away from home too</div>
-      <div class="muted" style="margin-bottom:12px">This page only works on your home Wi-Fi. The live remote shows what this
-        EO1 shows and changes pictures, brightness and the screen from anywhere, on mobile data too: no account, no
-        app, free. It goes through ntfy.zap.pm, a free ntfy server for EO1bian frames with no daily limit, encrypted
-        end to end, so it only carries scrambled bytes.</div>
-      <button class="primary" style="width:100%" onclick="liveRemote('pair')">Set up the live remote</button>
-    </div>
-    <div id="liveon" style="display:none;gap:10px">
-      <a class="file" id="liveopen" style="display:block;text-decoration:none">Open the remote on this phone</a>
-      <div class="muted">Another phone: scan this. Keep it to yourself: the code is the key to this EO1's remote.</div>
-      <img id="liveqr" alt="" style="width:180px;height:180px;margin:0 auto;display:block;background:#fff;border-radius:8px;image-rendering:pixelated">
-      <div class="switch"><button onclick="liveRemote('pair')">New key</button><button onclick="liveRemote('off')">Turn off</button></div>
-      <div class="muted">A new key disconnects the phones that have the old one.</div>
-    </div>
-    <details style="margin-top:4px">
-      <summary class="muted" style="cursor:pointer">Another ntfy server (optional)</summary>
-      <div class="muted" style="margin:8px 0">Ready to use: ntfy.zap.pm, hosted free for EO1bian frames by speville,
-        the maker of EO1bian. Prefer the public ntfy.sh (a daily message limit per home network) or your own ntfy
-        server (reachable over https from wherever your phone is)? Up to you. Now: <b id="liveserver">ntfy.zap.pm</b></div>
-      <div class="switch"><button onclick="liveServer(this, 'https://ntfy.zap.pm')">ntfy.zap.pm (default)</button>
-        <button onclick="liveServer(this, 'https://ntfy.sh')">ntfy.sh</button></div>
-      <div style="display:flex;gap:8px;margin-top:8px"><input class="text-in" id="ntfyserver" placeholder="https://ntfy.example.com" style="flex:1" inputmode="url">
-        <button onclick="liveServer(this)">Use</button></div>
-      <input class="text-in" id="ntfytoken" placeholder="Access token, if your server has one (tk_...)" style="margin-top:8px;width:100%"
-        autocomplete="off" autocapitalize="off" spellcheck="false">
-    </details>
-  </section>
-
-  <section class="card" id="albumcard" style="display:none">
-    <label class="line"><span>Albums</span><span class="muted" id="albumnow"></span></label>
-    <div id="albumlist" style="display:grid;gap:8px"></div>
-    <button id="albumall" onclick="setAlbums([])">Play all albums mixed</button>
-    <div class="muted" style="margin-top:6px">To pick a picture:</div>
-    <div style="display:flex;gap:8px"><select id="browsealbum" style="flex:1" onchange="if (browseOpen) browse()"></select>
-      <button id="browsebtn" style="min-height:44px;padding:8px 14px" onclick="browseToggle()">Show pictures</button></div>
-    <div class="muted" id="sheetmsg"></div>
-    <div class="sheet" id="sheet"></div>
-  </section>
-
-  <section class="card">
-    <label class="line"><span>Brightness</span><span class="muted" id="brv"></span></label>
-    <input type="range" id="br" min="1" max="255" oninput="brv.textContent = brLabel(this.value)" onchange="setBr(this.value)">
-    <div class="switch">
-      <button id="auto-off" onclick="auto(false)">Manual</button>
-      <button id="auto-on" onclick="auto(true)">Automatic</button>
-    </div>
-    <div id="autorange" style="display:none;margin-top:12px;gap:6px">
-      <label class="range"><span>Minimum</span><input type="range" id="amin" min="0" max="100" oninput="amin_v.textContent = this.value + ' %'" onchange="autoRange()"><span id="amin_v"></span></label>
-      <label class="range"><span>Maximum</span><input type="range" id="amax" min="1" max="100" oninput="amax_v.textContent = this.value + ' %'" onchange="autoRange()"><span id="amax_v"></span></label>
-      <label class="range"><span>Adjust</span><input type="range" id="aoff" min="-50" max="50" oninput="aoff_v.textContent = (this.value > 0 ? '+' : '') + this.value + ' %'" onchange="autoRange()"><span id="aoff_v"></span></label>
-    </div>
-    <div class="muted" id="brnote"></div>
-  </section>
-
-  <section class="card">
-    <label class="line"><span>Schedule</span><span class="muted">the screen sleeps, the slideshow waits</span></label>
-    <div class="switch">
-      <button id="sch-off" onclick="cmd('schedule', {enabled: 'off'})">Off</button>
-      <button id="sch-on" onclick="saveSchedule(true)">On</button>
-    </div>
-    <div class="times" style="margin-top:10px">Off from <input type="time" id="off1" value="23:00" onchange="saveSchedule()"> to <input type="time" id="on1" value="07:00" onchange="saveSchedule()"></div>
-    <div class="times" id="win2" style="margin-top:8px;display:none">and from <input type="time" id="off2" onchange="saveSchedule()"> to <input type="time" id="on2" onchange="saveSchedule()"> <button style="min-height:36px;padding:6px 10px" onclick="win2Open = false; $('off2').value = $('on2').value = ''; saveSchedule()">✕</button></div>
-    <button id="addwin" style="margin-top:8px;min-height:40px;padding:8px 12px;font-weight:500" onclick="win2Open = true; $('win2').style.display = ''; this.style.display = 'none'">＋ Second time</button>
-    <label class="line" style="margin-top:6px"><span>Dark room sleep</span><span class="muted" id="darknote">light sensor</span></label>
-    <div class="switch">
-      <button id="dark-off" onclick="saveDarkSleep(false)">Off</button>
-      <button id="dark-on" onclick="saveDarkSleep(true)">On</button>
-    </div>
-    <div id="darkopts" style="display:none;gap:8px">
-      <div class="row2">
-        <select id="darklux" onchange="saveDarkSleep()">
-          <option value="1">≤ 1 lx (pitch dark)</option>
-          <option value="2">≤ 2 lx (dark room)</option>
-          <option value="5">≤ 5 lx (very dim)</option>
-          <option value="10">≤ 10 lx (dim)</option>
-        </select>
-        <select id="darkdelay" onchange="saveDarkSleep()">
-          <option value="60">After 1 min</option>
-          <option value="180">After 3 min</option>
-          <option value="300">After 5 min</option>
-          <option value="600">After 10 min</option>
-        </select>
+  <!-- PLAY TAB -->
+  <div class="tabpane" id="pane-play">
+    <section class="card now">
+      <img id="shot" alt="" onclick="openBig()">
+      <div>
+        <div class="muted">Now showing</div>
+        <div class="title" id="title">…</div>
+        <div class="muted" id="source"></div>
+        <button id="hidebtn" class="ghost" style="margin-top:8px;min-height:34px;padding:4px 10px;font-size:13px" onclick="hideNow()">Hide this</button>
       </div>
-      <div class="muted">Sleeps when the room stays dark; wakes automatically when lights turn back on.</div>
-    </div>
-  </section>
+    </section>
 
-  <section class="card">
-    <label class="line"><span>Each picture</span><span class="muted">in the EO1's own slideshow</span></label>
-    <select id="interval" onchange="cmd('interval', {value: this.value})">
-      <option value="0">As set in the gallery</option><option value="30">30 seconds</option><option value="60">1 minute</option>
-      <option value="120">2 minutes</option><option value="300">5 minutes</option><option value="900">15 minutes</option>
-      <option value="1800">30 minutes</option><option value="3600">1 hour</option><option value="10800">3 hours</option>
-      <option value="21600">6 hours</option><option value="43200">12 hours</option><option value="86400">1 day</option>
-      <option value="keep">Keep this picture</option>
-    </select>
-    <div class="switch">
-      <button id="shuf-off" onclick="cmd('shuffle', {value: 'off'})">In order</button>
-      <button id="shuf-on" onclick="cmd('shuffle', {value: 'on'})">Shuffle</button>
-    </div>
-    <label class="line"><span>Cross-fade</span><span class="muted">between pictures</span></label>
-    <div class="switch">
-      <button id="tr-0" onclick="cmd('transition', {value: '0'})">Instant</button>
-      <button id="tr-08" onclick="cmd('transition', {value: '0.8'})">Fast</button>
-      <button id="tr-15" onclick="cmd('transition', {value: '1.5'})">Smooth</button>
-      <button id="tr-3" onclick="cmd('transition', {value: '3'})">Gallery</button>
-    </div>
-  </section>
+    <section class="card">
+      <div class="row4">
+        <button onclick="cmd('prev')">◀ Prev</button>
+        <button id="pinbtn" onclick="togglePin()">Hold</button>
+        <button id="screenbtn" onclick="toggleScreen()">Screen</button>
+        <button onclick="cmd('next')">Next ▶</button>
+      </div>
+    </section>
 
-  <section class="card">
-    <label class="line"><span>Titles &amp; overlay</span><span class="muted">optional label &amp; corner clock</span></label>
-    <div class="switch">
-      <button id="titles-off" onclick="cmd('titles', {value: 'off'})">Off</button>
-      <button id="titles-on" onclick="cmd('titles', {value: 'on'})">On</button>
-    </div>
-    <div class="switch" id="stylerow">
-      <button id="style-caption" onclick="cmd('titles', {style: 'caption'})">Caption</button>
-      <button id="style-placard" onclick="cmd('titles', {style: 'placard'})">Museum placard</button>
-    </div>
-    <div class="switch" id="fontrow">
-      <button id="font-sans" onclick="cmd('titles', {font: 'sans'})" style="font-family: 'EO Inter', system-ui, sans-serif">Modern</button>
-      <button id="font-eo" onclick="cmd('titles', {font: 'eo'})" style="font-family: 'EO Jost', system-ui, sans-serif">EO style</button>
-      <button id="font-serif" onclick="cmd('titles', {font: 'serif'})" style="font-family: 'EO Fraunces', Georgia, serif">Classic</button>
-    </div>
-    <label class="line"><span>Clock</span><span class="muted">minimal corner time</span></label>
-    <div class="switch">
-      <button id="clock-off" onclick="cmd('titles', {clock: 'off'})">Off</button>
-      <button id="clock-top-right" onclick="cmd('titles', {clock: 'top-right'})">Top right</button>
-      <button id="clock-bottom-right" onclick="cmd('titles', {clock: 'bottom-right'})">Bottom right</button>
-    </div>
-    <div class="switch" id="clock24row" style="display:none">
-      <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
-      <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
-    </div>
-    <label class="line"><span>Orientation</span><span class="muted" id="rotnote">portrait or landscape</span></label>
-    <div class="row2">
-      <button id="rot-90" onclick="cmd('rotate', {value: '90'})">Portrait</button>
-      <button id="rot-270" onclick="cmd('rotate', {value: '270'})">Portrait ↻</button>
-      <button id="rot-0" onclick="cmd('rotate', {value: '0'})">Landscape</button>
-      <button id="rot-180" onclick="cmd('rotate', {value: '180'})">Landscape ↻</button>
-    </div>
-    <label class="line"><span>Framing</span><span class="muted" id="framenote">when a picture doesn't match 9:16</span></label>
-    <div class="switch">
-      <button id="edges-blur" onclick="cmd('titles', {edges: 'blur'})">Blur</button>
-      <button id="edges-mat" onclick="cmd('titles', {edges: 'mat'})">Mat</button>
-      <button id="edges-black" onclick="cmd('titles', {edges: 'black'})">Black</button>
-      <button id="edges-fill" onclick="cmd('titles', {edges: 'fill'})">Fill</button>
-    </div>
-  </section>
+    <section class="card">
+      <label class="line"><span>Brightness</span><span class="muted" id="brv"></span></label>
+      <input type="range" id="br" min="1" max="255" oninput="brv.textContent = brLabel(this.value)" onchange="setBr(this.value)">
+      <div class="switch">
+        <button id="auto-off" onclick="auto(false)">Manual</button>
+        <button id="auto-on" onclick="auto(true)">Automatic</button>
+      </div>
+      <div id="autorange" style="display:none;gap:6px">
+        <label class="range"><span>Minimum</span><input type="range" id="amin" min="0" max="100" oninput="amin_v.textContent = this.value + ' %'" onchange="autoRange()"><span id="amin_v"></span></label>
+        <label class="range"><span>Maximum</span><input type="range" id="amax" min="1" max="100" oninput="amax_v.textContent = this.value + ' %'" onchange="autoRange()"><span id="amax_v"></span></label>
+        <label class="range"><span>Adjust</span><input type="range" id="aoff" min="-50" max="50" oninput="aoff_v.textContent = (this.value > 0 ? '+' : '') + this.value + ' %'" onchange="autoRange()"><span id="aoff_v"></span></label>
+      </div>
+      <div class="muted" id="brnote"></div>
+    </section>
 
-  <section class="card">
-    <label class="line"><span>Your pictures on EO1</span><span class="muted" id="upcount"></span></label>
-    <input class="text-in" id="upalbum" list="albumdl" placeholder="Album (optional, default: Your pictures)" autocomplete="off">
-    <datalist id="albumdl"></datalist>
-    <div class="dropzone" id="dropzone">
-      <label class="file">＋ Add pictures<input type="file" id="upfile" accept="image/*,.heic,.heif" multiple onchange="upload(this.files, this)"></label>
-      <div class="muted" id="upstatus">Tap to choose or drag &amp; drop photos here (tap any thumbnail below to show or edit)</div>
-      <div class="prog" id="upprog"><i id="upbar"></i></div>
-    </div>
-    <div id="uptools" style="display:none;gap:8px;align-items:center">
-      <select id="upfilter" style="flex:1" onchange="setUpFilter(this.value)"></select>
-      <button id="upselbtn" style="min-height:44px;padding:8px 14px" onclick="toggleUpSelect()">Select</button>
-    </div>
-    <div id="upbulk" class="bulkbar" style="display:none">
-      <div class="line">
-        <span id="upselcount" style="font-weight:600">0 selected</span>
-        <div style="display:flex;gap:6px">
-          <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="selectAllVisible()">Select all</button>
-          <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="clearUpSelect()">Clear</button>
+    <section class="card" id="albumcard" style="display:none">
+      <label class="line"><span>Albums</span><span class="muted" id="albumnow"></span></label>
+      <div id="albumlist" style="display:grid;gap:8px"></div>
+      <button id="albumall" onclick="setAlbums([])">Play all albums mixed</button>
+      <div class="sep">
+        <div class="muted">Pick a picture to show now:</div>
+        <div style="display:flex;gap:8px"><select id="browsealbum" style="flex:1" onchange="if (browseOpen) browse()"></select>
+          <button id="browsebtn" style="min-height:44px;padding:8px 14px" onclick="browseToggle()">Show pictures</button></div>
+        <div class="muted" id="sheetmsg"></div>
+        <div class="sheet" id="sheet"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- PHOTOS TAB -->
+  <div class="tabpane" id="pane-photos">
+    <section class="card">
+      <label class="line"><span>Your pictures on EO1</span><span class="muted" id="upcount"></span></label>
+      <input class="text-in" id="upalbum" list="albumdl" placeholder="Upload to album (blank = Your pictures)" autocomplete="off">
+      <datalist id="albumdl"></datalist>
+      <div class="dropzone" id="dropzone">
+        <label class="file">＋ Add pictures<input type="file" id="upfile" accept="image/*,.heic,.heif" multiple onchange="upload(this.files, this)"></label>
+        <div class="muted" id="upstatus">Tap a photo below to show, edit, or delete · use Select for bulk actions</div>
+        <div class="prog" id="upprog"><i id="upbar"></i></div>
+      </div>
+      <div id="uptools" style="display:none;gap:8px;align-items:center">
+        <select id="upfilter" style="flex:1" onchange="setUpFilter(this.value)"></select>
+        <button id="upselbtn" style="min-height:44px;padding:8px 14px" onclick="toggleUpSelect()">Select</button>
+      </div>
+      <div id="upbulk" class="bulkbar" style="display:none">
+        <div class="line" style="display:flex;justify-content:space-between;align-items:center">
+          <span id="upselcount" style="font-weight:600">0 selected</span>
+          <div style="display:flex;gap:6px">
+            <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="selectAllVisible()">Select all</button>
+            <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="clearUpSelect()">Clear</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <input class="text-in" id="upbulkalb" list="albumdl" placeholder="Move to album (blank = Your pictures)" style="flex:1" autocomplete="off">
+          <button class="primary" style="min-height:44px;padding:8px 14px" onclick="bulkMove()">Move</button>
+        </div>
+        <div class="switch">
+          <button onclick="bulkFit('contain')">Fit</button>
+          <button onclick="bulkFit('cover')">Fill</button>
+          <button class="danger" onclick="bulkDelete()">Delete</button>
         </div>
       </div>
-      <div style="display:flex;gap:8px">
-        <input class="text-in" id="upbulkalb" list="albumdl" placeholder="Move to album (blank = Your pictures)" style="flex:1" autocomplete="off">
-        <button class="primary" style="min-height:44px;padding:8px 14px" onclick="bulkMove()">Move</button>
+      <div class="grid" id="uploads"></div>
+    </section>
+
+    <section class="card" id="hiddencard" style="display:none">
+      <label class="line"><span>Hidden</span><span class="muted" id="hiddencount"></span></label>
+      <div id="hiddenlist" style="display:grid;gap:8px"></div>
+    </section>
+  </div>
+
+  <!-- DISPLAY TAB -->
+  <div class="tabpane" id="pane-display">
+    <section class="card">
+      <label class="line"><span>Orientation</span><span class="muted" id="rotnote">portrait or landscape</span></label>
+      <div class="row2">
+        <button id="rot-90" onclick="cmd('rotate', {value: '90'})">Portrait</button>
+        <button id="rot-270" onclick="cmd('rotate', {value: '270'})">Portrait ↻</button>
+        <button id="rot-0" onclick="cmd('rotate', {value: '0'})">Landscape</button>
+        <button id="rot-180" onclick="cmd('rotate', {value: '180'})">Landscape ↻</button>
       </div>
+      <div class="sep">
+        <label class="line"><span>Framing</span><span class="muted" id="framenote">when a picture doesn't match 9:16</span></label>
+        <div class="switch">
+          <button id="edges-blur" onclick="cmd('titles', {edges: 'blur'})">Blur</button>
+          <button id="edges-mat" onclick="cmd('titles', {edges: 'mat'})">Mat</button>
+          <button id="edges-black" onclick="cmd('titles', {edges: 'black'})">Black</button>
+          <button id="edges-fill" onclick="cmd('titles', {edges: 'fill'})">Fill</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="line"><span>Titles</span><span class="muted">optional artwork label</span></label>
       <div class="switch">
-        <button onclick="bulkFit('contain')">Fit</button>
-        <button onclick="bulkFit('cover')">Fill</button>
-        <button class="danger" onclick="bulkDelete()">Delete</button>
+        <button id="titles-off" onclick="cmd('titles', {value: 'off'})">Off</button>
+        <button id="titles-on" onclick="cmd('titles', {value: 'on'})">On</button>
       </div>
-    </div>
-    <div class="grid" id="uploads"></div>
-  </section>
+      <div id="titleopts" style="display:grid;gap:8px">
+        <div class="switch" id="stylerow">
+          <button id="style-caption" onclick="cmd('titles', {style: 'caption'})">Caption</button>
+          <button id="style-placard" onclick="cmd('titles', {style: 'placard'})">Museum placard</button>
+        </div>
+        <div class="switch" id="fontrow">
+          <button id="font-sans" onclick="cmd('titles', {font: 'sans'})" style="font-family: 'EO Inter', system-ui, sans-serif">Modern</button>
+          <button id="font-eo" onclick="cmd('titles', {font: 'eo'})" style="font-family: 'EO Jost', system-ui, sans-serif">EO style</button>
+          <button id="font-serif" onclick="cmd('titles', {font: 'serif'})" style="font-family: 'EO Fraunces', Georgia, serif">Classic</button>
+        </div>
+      </div>
+      <div class="sep">
+        <label class="line"><span>Clock</span><span class="muted">minimal corner time</span></label>
+        <div class="switch">
+          <button id="clock-off" onclick="cmd('titles', {clock: 'off'})">Off</button>
+          <button id="clock-top-right" onclick="cmd('titles', {clock: 'top-right'})">Top right</button>
+          <button id="clock-bottom-right" onclick="cmd('titles', {clock: 'bottom-right'})">Bottom right</button>
+        </div>
+        <div class="switch" id="clock24row" style="display:none">
+          <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
+          <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
+        </div>
+      </div>
+    </section>
 
-  <section class="card" id="hiddencard" style="display:none">
-    <label class="line"><span>Hidden</span><span class="muted" id="hiddencount"></span></label>
-    <div id="hiddenlist" style="display:grid;gap:8px"></div>
-  </section>
+    <section class="card">
+      <label class="line"><span>Slideshow</span><span class="muted">each picture</span></label>
+      <select id="interval" onchange="cmd('interval', {value: this.value})">
+        <option value="0">As set in the gallery</option><option value="30">30 seconds</option><option value="60">1 minute</option>
+        <option value="120">2 minutes</option><option value="300">5 minutes</option><option value="900">15 minutes</option>
+        <option value="1800">30 minutes</option><option value="3600">1 hour</option><option value="10800">3 hours</option>
+        <option value="21600">6 hours</option><option value="43200">12 hours</option><option value="86400">1 day</option>
+        <option value="keep">Keep this picture</option>
+      </select>
+      <div class="switch">
+        <button id="shuf-off" onclick="cmd('shuffle', {value: 'off'})">In order</button>
+        <button id="shuf-on" onclick="cmd('shuffle', {value: 'on'})">Shuffle</button>
+      </div>
+      <div class="sep">
+        <label class="line"><span>Cross-fade</span><span class="muted">between pictures</span></label>
+        <div class="switch">
+          <button id="tr-0" onclick="cmd('transition', {value: '0'})">Instant</button>
+          <button id="tr-08" onclick="cmd('transition', {value: '0.8'})">Fast</button>
+          <button id="tr-15" onclick="cmd('transition', {value: '1.5'})">Smooth</button>
+          <button id="tr-3" onclick="cmd('transition', {value: '3'})">Gallery</button>
+        </div>
+      </div>
+    </section>
 
-  <section class="card">
-    <label class="line"><span>GitHub gallery</span><span class="muted" id="ghnow"></span></label>
-    <div class="muted">Your own pictures and videos from a private GitHub repository made from gallery-template
-      (also the way to show your rescued Electric Objects art again; see the README).</div>
-    <input class="text-in" id="ghrepo" placeholder="you/eo1-gallery" autocomplete="off" autocapitalize="off" spellcheck="false">
-    <input class="text-in" id="ghtoken" type="password" placeholder="read-only access token (github_pat_...)" autocomplete="off">
-    <button onclick="saveGallery(this)">Save</button>
-  </section>
+    <section class="card">
+      <label class="line"><span>Schedule</span><span class="muted">screen sleeps, slideshow waits</span></label>
+      <div class="switch">
+        <button id="sch-off" onclick="cmd('schedule', {enabled: 'off'})">Off</button>
+        <button id="sch-on" onclick="saveSchedule(true)">On</button>
+      </div>
+      <div id="schopts" style="display:grid;gap:8px">
+        <div class="times">Off from <input type="time" id="off1" value="23:00" onchange="saveSchedule()"> to <input type="time" id="on1" value="07:00" onchange="saveSchedule()"></div>
+        <div class="times" id="win2" style="display:none">and from <input type="time" id="off2" onchange="saveSchedule()"> to <input type="time" id="on2" onchange="saveSchedule()"> <button style="min-height:36px;padding:6px 10px" onclick="win2Open = false; $('off2').value = $('on2').value = ''; saveSchedule()">✕</button></div>
+        <button id="addwin" style="min-height:40px;padding:8px 12px;font-weight:500" onclick="win2Open = true; $('win2').style.display = ''; this.style.display = 'none'">＋ Second time</button>
+      </div>
+      <div class="sep">
+        <label class="line"><span>Dark room sleep</span><span class="muted" id="darknote">light sensor</span></label>
+        <div class="switch">
+          <button id="dark-off" onclick="saveDarkSleep(false)">Off</button>
+          <button id="dark-on" onclick="saveDarkSleep(true)">On</button>
+        </div>
+        <div id="darkopts" style="display:none;gap:8px">
+          <div class="row2">
+            <select id="darklux" onchange="saveDarkSleep()">
+              <option value="1">≤ 1 lx (pitch dark)</option>
+              <option value="2">≤ 2 lx (dark room)</option>
+              <option value="5">≤ 5 lx (very dim)</option>
+              <option value="10">≤ 10 lx (dim)</option>
+            </select>
+            <select id="darkdelay" onchange="saveDarkSleep()">
+              <option value="60">After 1 min</option>
+              <option value="180">After 3 min</option>
+              <option value="300">After 5 min</option>
+              <option value="600">After 10 min</option>
+            </select>
+          </div>
+          <div class="muted">Sleeps when the room stays dark; wakes automatically when lights turn back on.</div>
+        </div>
+      </div>
+    </section>
+  </div>
 
-  <section class="card">
-    <label class="line"><span>Immich</span><span class="muted" id="imnow"></span></label>
-    <div class="muted">Pictures from albums on your own Immich server. This EO1 keeps a copy (fitted to its screen)
-      and checks for new pictures every minute. While Immich is on, it is shown instead of the GitHub gallery.</div>
-    <input class="text-in" id="imurl" placeholder="http://192.168.1.20:2283" inputmode="url" autocomplete="off"
-      autocapitalize="off" spellcheck="false">
-    <input class="text-in" id="imkey" type="password" placeholder="API key (Immich: Account settings > API keys)"
-      autocomplete="off">
-    <button onclick="immichLoad(this)">Show albums</button>
-    <div id="imalbums" style="display:grid;gap:8px;margin-top:8px"></div>
-    <button id="imsave" style="display:none;margin-top:8px" onclick="immichSave(this)">Show these albums</button>
-    <button id="imoff" style="display:none;margin-top:8px" onclick="immichOff(this)">Stop using Immich</button>
-  </section>
+  <!-- SYSTEM TAB -->
+  <div class="tabpane" id="pane-system">
+    <section class="card">
+      <div class="tiles" id="tiles"></div>
+      <dl class="status" id="status"></dl>
+    </section>
 
-  <section class="card">
-    <label class="line"><span>Remote access</span><span class="muted" id="tsstate"></span></label>
-    <div id="tsoff">
-      <div class="muted" style="margin-bottom:10px">This page from anywhere, live, with the free Tailscale app on your phone:
-        a private link between your phone and this EO1, nothing opened on your router.</div>
-      <button onclick="remoteAccess('on', this)">Turn on</button>
-    </div>
-    <div id="tslogin" style="display:none;gap:10px">
-      <div>Sign in to Tailscale for this EO1 (a free account; Google, Apple, Microsoft or GitHub):</div>
-      <a class="file" id="tslink" target="_blank" rel="noopener" style="display:block;text-decoration:none">Sign in to Tailscale</a>
-      <div class="muted">Then install the Tailscale app on your phone and sign in with the same account.</div>
-    </div>
-    <div id="tson" style="display:none;gap:10px">
-      <div>On as <b id="tsname"></b>. Away from home, with Tailscale on in the phone:</div>
-      <a class="file" id="tsopen" style="display:block;text-decoration:none">Open this page through Tailscale</a>
-      <div class="muted">Add that page to your home screen too. Next, previous and the live picture work as at home.</div>
-      <div class="switch"><button onclick="remoteAccess('off', this)">Turn off</button><button onclick="remoteAccess('forget', this)">Sign out</button></div>
-    </div>
-  </section>
+    <section class="card" id="updcard">
+      <label class="line"><span>Software</span><span class="muted" id="ver"></span></label>
+      <button id="updbtn" onclick="checkUpdate()">Check for updates</button>
+      <div class="muted" id="updnote"></div>
+    </section>
 
-  <section class="card">
-    <label class="line"><span>Connect a computer</span><span class="muted">SSH, scripts, AI assistants</span></label>
-    <div id="pairidle"><button onclick="pairStart()">Connect a computer</button></div>
-    <div id="pairbox" style="display:none;gap:10px">
-      <div style="text-align:center;font:700 40px/1.1 ui-monospace,Consolas,monospace;letter-spacing:.3em" id="paircode"></div>
-      <div class="muted" style="text-align:center" id="pairexp"></div>
-      <div><b>Easiest:</b> on the computer, open a web browser, go to <b id="pairurl"></b> and type the code there.</div>
-      <div><b>Or</b> type one line:</div>
-      <div class="muted">Windows (PowerShell)<br><code id="pairwin" style="white-space:nowrap;color:var(--text)"></code></div>
-      <div class="muted">Mac / Linux (Terminal)<br><code id="pairmac" style="white-space:nowrap;color:var(--text)"></code></div>
-      <button class="ghost" id="pairshare" onclick="pairShare()" style="display:none">Send to my computer…</button>
-    </div>
-    <div id="pairkeys" class="muted"></div>
-  </section>
+    <details class="card fold" id="livecard">
+      <summary><span>Live from anywhere</span><span class="fold-r"><span class="muted" id="livestate"></span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div id="liveoff" style="display:grid;gap:10px">
+          <div class="muted">Control your EO1 away from home on mobile data (no account, no app, free). Goes through ntfy.zap.pm encrypted end to end.</div>
+          <button class="primary" style="width:100%" onclick="liveRemote('pair')">Set up the live remote</button>
+        </div>
+        <div id="liveon" style="display:none;gap:10px">
+          <a class="file" id="liveopen" style="display:block;text-decoration:none">Open the remote on this phone</a>
+          <div class="muted">Another phone: scan this. Keep it to yourself: the code is the key to this EO1's remote.</div>
+          <img id="liveqr" alt="" style="width:180px;height:180px;margin:0 auto;display:block;background:#fff;border-radius:8px;image-rendering:pixelated">
+          <div class="switch"><button onclick="liveRemote('pair')">New key</button><button onclick="liveRemote('off')">Turn off</button></div>
+          <div class="muted">A new key disconnects the phones that have the old one.</div>
+        </div>
+        <details>
+          <summary class="muted" style="cursor:pointer">Another ntfy server (optional)</summary>
+          <div class="muted" style="margin:8px 0">Ready to use: ntfy.zap.pm, hosted free for EO1bian frames. Or use ntfy.sh / your own ntfy server. Now: <b id="liveserver">ntfy.zap.pm</b></div>
+          <div class="switch"><button onclick="liveServer(this, 'https://ntfy.zap.pm')">ntfy.zap.pm</button>
+            <button onclick="liveServer(this, 'https://ntfy.sh')">ntfy.sh</button></div>
+          <div style="display:flex;gap:8px;margin-top:8px"><input class="text-in" id="ntfyserver" placeholder="https://ntfy.example.com" style="flex:1" inputmode="url">
+            <button onclick="liveServer(this)">Use</button></div>
+          <input class="text-in" id="ntfytoken" placeholder="Access token, if your server has one (tk_...)" style="margin-top:8px;width:100%"
+            autocomplete="off" autocapitalize="off" spellcheck="false">
+        </details>
+      </div>
+    </details>
 
-  <section class="card" id="updcard">
-    <label class="line"><span>Software</span><span class="muted" id="ver"></span></label>
-    <button id="updbtn" onclick="checkUpdate()">Check for updates</button>
-    <div class="muted" id="updnote"></div>
-  </section>
+    <details class="card fold" id="ghfold">
+      <summary><span>GitHub gallery</span><span class="fold-r"><span class="muted" id="ghnow"></span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div class="muted">Your own pictures and videos from a private GitHub repository made from gallery-template.</div>
+        <input class="text-in" id="ghrepo" placeholder="you/eo1-gallery" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input class="text-in" id="ghtoken" type="password" placeholder="read-only access token (github_pat_...)" autocomplete="off">
+        <button onclick="saveGallery(this)">Save</button>
+      </div>
+    </details>
 
-  <section class="card">
-    <div class="tiles" id="tiles"></div>
-    <dl class="status" id="status" style="margin-top:12px"></dl>
-  </section>
+    <details class="card fold" id="imfold">
+      <summary><span>Immich</span><span class="fold-r"><span class="muted" id="imnow"></span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div class="muted">Pictures from albums on your own Immich server. While Immich is on, it is shown instead of the GitHub gallery.</div>
+        <input class="text-in" id="imurl" placeholder="http://192.168.1.20:2283" inputmode="url" autocomplete="off"
+          autocapitalize="off" spellcheck="false">
+        <input class="text-in" id="imkey" type="password" placeholder="API key (Immich: Account settings > API keys)"
+          autocomplete="off">
+        <button onclick="immichLoad(this)">Show albums</button>
+        <div id="imalbums" style="display:grid;gap:8px"></div>
+        <button id="imsave" style="display:none" onclick="immichSave(this)">Show these albums</button>
+        <button id="imoff" style="display:none" onclick="immichOff(this)">Stop using Immich</button>
+      </div>
+    </details>
+
+    <details class="card fold" id="tsfold">
+      <summary><span>Tailscale remote access</span><span class="fold-r"><span class="muted" id="tsstate"></span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div id="tsoff" style="display:grid;gap:10px">
+          <div class="muted">Open this page from anywhere with the free Tailscale app on your phone: a private link between your phone and this EO1, nothing opened on your router.</div>
+          <button onclick="remoteAccess('on', this)">Turn on</button>
+        </div>
+        <div id="tslogin" style="display:none;gap:10px">
+          <div>Sign in to Tailscale for this EO1 (a free account; Google, Apple, Microsoft or GitHub):</div>
+          <a class="file" id="tslink" target="_blank" rel="noopener" style="display:block;text-decoration:none">Sign in to Tailscale</a>
+          <div class="muted">Then install the Tailscale app on your phone and sign in with the same account.</div>
+        </div>
+        <div id="tson" style="display:none;gap:10px">
+          <div>On as <b id="tsname"></b>. Away from home, with Tailscale on in the phone:</div>
+          <a class="file" id="tsopen" style="display:block;text-decoration:none">Open this page through Tailscale</a>
+          <div class="muted">Add that page to your home screen too. Next, previous and the live picture work as at home.</div>
+          <div class="switch"><button onclick="remoteAccess('off', this)">Turn off</button><button onclick="remoteAccess('forget', this)">Sign out</button></div>
+        </div>
+      </div>
+    </details>
+
+    <details class="card fold" id="sshfold">
+      <summary><span>Connect a computer</span><span class="fold-r"><span class="muted" id="sshstate">SSH</span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div id="pairidle"><button style="width:100%" onclick="pairStart()">Connect a computer</button></div>
+        <div id="pairbox" style="display:none;gap:10px">
+          <div style="text-align:center;font:700 40px/1.1 ui-monospace,Consolas,monospace;letter-spacing:.3em" id="paircode"></div>
+          <div class="muted" style="text-align:center" id="pairexp"></div>
+          <div><b>Easiest:</b> on the computer, open a web browser, go to <b id="pairurl"></b> and type the code there.</div>
+          <div><b>Or</b> type one line:</div>
+          <div class="muted">Windows (PowerShell)<br><code id="pairwin" style="white-space:nowrap;color:var(--text)"></code></div>
+          <div class="muted">Mac / Linux (Terminal)<br><code id="pairmac" style="white-space:nowrap;color:var(--text)"></code></div>
+          <button class="ghost" id="pairshare" onclick="pairShare()" style="display:none">Send to my computer…</button>
+        </div>
+        <div id="pairkeys" class="muted"></div>
+      </div>
+    </details>
+  </div>
 </main>
 <div id="big" onclick="closeBig()"><img id="bigimg" alt=""><span>Tap to close</span></div>
 <div id="upmodal" onclick="if (event.target === this) closeUploadModal()">
@@ -457,6 +516,24 @@ const T = new URLSearchParams(location.hash.slice(1)).get('token') || localStora
 localStorage.setItem('eo1token', T);
 const $ = id => document.getElementById(id);
 let st = {};
+const TABS = ['play', 'photos', 'display', 'system'];
+let activeTab = 'play';
+try { const saved = localStorage.getItem('eo1tab'); if (TABS.includes(saved)) activeTab = saved; } catch (e) {}
+function setTab(tab) {
+  if (!TABS.includes(tab)) tab = 'play';
+  activeTab = tab;
+  try { localStorage.setItem('eo1tab', tab); } catch (e) {}
+  for (const t of TABS) {
+    $('tab-' + t).classList.toggle('active', t === tab);
+    $('tab-' + t).setAttribute('aria-selected', t === tab ? 'true' : 'false');
+    $('pane-' + t).classList.toggle('active', t === tab);
+  }
+}
+const foldsAutoOpened = new Set();
+function autoOpenFold(id, active) {
+  if (active && !foldsAutoOpened.has(id)) { foldsAutoOpened.add(id); $(id).open = true; }
+}
+setTab(activeTab);
 
 function toast(msg, ms = 2200) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms); }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -601,9 +678,9 @@ async function showLive(r) {
   r = r || {paired: false};
   $('livestate').textContent = r.paired ? (r.watching ? 'a phone is watching' : 'on') : 'off';
   $('liveserver').textContent = (r.server || 'https://ntfy.zap.pm').replace(/^https:\/\//, '') + (r.token ? ' (with a token)' : '');
-  $('liveoff').style.display = r.paired ? 'none' : '';
-  $('livecard').style.borderColor = r.paired ? '' : 'var(--accent)';   // stands out until it is set up
+  $('liveoff').style.display = r.paired ? 'none' : 'grid';
   $('liveon').style.display = r.paired ? 'grid' : 'none';
+  autoOpenFold('livecard', !!r.paired);
   if (r.paired && liveShown !== (r.link || liveShown || 'x')) {
     try {
       const j = r.link ? r : (await call('liveRemote', {value: 'link'})).liveRemote;
@@ -624,9 +701,10 @@ async function remoteAccess(v, btn) {
 function showRemote(r) {
   r = r || {state: 'off'};
   $('tsstate').textContent = {off: 'off', starting: 'starting...', login: 'waiting for sign-in', on: 'on'}[r.state] || '';
-  $('tsoff').style.display = r.state === 'off' ? '' : 'none';
+  $('tsoff').style.display = r.state === 'off' ? 'grid' : 'none';
   $('tslogin').style.display = r.state === 'login' || r.state === 'starting' ? 'grid' : 'none';
   $('tson').style.display = r.state === 'on' ? 'grid' : 'none';
+  autoOpenFold('tsfold', r.state && r.state !== 'off');
   if (r.authUrl) $('tslink').href = r.authUrl;
   if (r.state === 'on') {
     $('tsname').textContent = r.name || r.ip;
@@ -716,6 +794,7 @@ async function loadKeys() {
   try {
     const j = await call('sshKeys');
     const ks = j.keys || [];
+    $('sshstate').textContent = ks.length ? ks.length + ' connected' : 'off';
     $('pairkeys').innerHTML = ks.length ? 'Connected: ' + ks.map((k, i) => `${esc(k.name)} <button style="min-height:32px;padding:4px 10px;font-weight:500" onclick="pairRemove(${i})">Remove</button>`).join(' · ')
       + (j.sshOn ? '' : ' (SSH is off)') : 'No computer connected; SSH is off.';
   } catch (e) {}
@@ -749,6 +828,7 @@ async function checkUpdate(quiet) {
       b.textContent = 'Install ' + j.latest;
       b.classList.add('update');
       $('updcard').classList.add('has-update');
+      $('tab-system').classList.add('has-dot');
       $('updtopver').textContent = j.current + ' → ' + j.latest;
       $('updtopbtn').textContent = 'Install ' + j.latest;
       $('updtop').style.display = '';
@@ -943,13 +1023,10 @@ async function bulkDelete() {
 async function hideNow() {
   const s = st.showing || {};
   if (!String(s.id || '').startsWith('local-')) { toast('Only gallery pictures can be hidden here'); return; }
+  if (!confirm('Hide "' + (s.title || 'this picture') + '" from the slideshow?')) return;
   cmd('hide', {id: s.id, title: s.title || ''});
 }
 function unhide(id) { cmd('unhide', {id}); }
-async function delUpload(id) {
-  if (!confirm('Remove this picture from EO1?')) return;
-  cmd('deleteUpload', {id});
-}
 
 function render() {
   const s = st.showing || {};
@@ -970,14 +1047,15 @@ function render() {
   $('dark-on').classList.toggle('on', !!ds.enabled); $('dark-off').classList.toggle('on', !ds.enabled);
   $('darkopts').style.display = ds.enabled ? 'grid' : 'none';
   $('darknote').textContent = ds.sleeping ? 'sleeping (dark room)' : (st.lux != null ? 'now ' + st.lux + ' lx' : 'light sensor');
+  const sch = st.schedule || {}, sw = sch.windows || [];
+  $('schopts').style.display = sch.enabled ? 'grid' : 'none';
   if (!editing && !sliding) {
     $('amin').value = st.autoMin ?? 2; $('amax').value = st.autoMax ?? 100; $('aoff').value = st.autoOffset ?? 0;
     for (const k of ['amin', 'amax', 'aoff']) $(k).dispatchEvent(new Event('input'));
-    const sch = st.schedule || {}, w = sch.windows || [];
     $('sch-on').classList.toggle('on', !!sch.enabled); $('sch-off').classList.toggle('on', !sch.enabled);
-    if (w[0]) { $('off1').value = w[0].off; $('on1').value = w[0].on; }
-    $('off2').value = w[1] ? w[1].off : ''; $('on2').value = w[1] ? w[1].on : '';
-    const show2 = !!(w[1] || win2Open);
+    if (sw[0]) { $('off1').value = sw[0].off; $('on1').value = sw[0].on; }
+    $('off2').value = sw[1] ? sw[1].off : ''; $('on2').value = sw[1] ? sw[1].on : '';
+    const show2 = !!(sw[1] || win2Open);
     $('win2').style.display = show2 ? '' : 'none'; $('addwin').style.display = show2 ? 'none' : '';
     if (ds.lux != null) $('darklux').value = String(Math.round(ds.lux));
     if (ds.delay != null) $('darkdelay').value = String(ds.delay);
@@ -991,6 +1069,7 @@ function render() {
   $('brnote').textContent = (st.auto ? 'Follows the room light (' + (st.lux ?? '–') + ' lux). ' : '') +
     (st.nightCap < 255 ? 'Evening and night: never above ' + pct(st.nightCap) + ' (night limit in eo1.txt); higher settings look the same until morning.' : '');
   const ups = st.uploads || [];
+  $('photosbadge').textContent = ups.length ? ' · ' + ups.length : '';
   const hiddenIds = new Set((st.hidden || []).map(h => h.id));
   const upIdSet = new Set(ups.map(u => u.id));
   for (const id of [...upSelected]) { if (!upIdSet.has(id)) upSelected.delete(id); }
@@ -1033,13 +1112,11 @@ function render() {
         + `<img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt="">`
         + (upSelecting ? `<span class="sel-dot">${isSel ? '✓' : ''}</span>` : '')
         + (isHid ? '<span class="hidden-tag">hidden</span>' : `<span class="up-cap">${cap}</span>`)
-        + (upSelecting ? '' : `<button onclick='event.stopPropagation(); delUpload(${idJs})'>✕</button>`)
         + `</div>`;
     }).join('');
   }
   $('titles-on').classList.toggle('on', !!st.titles); $('titles-off').classList.toggle('on', !st.titles);
-  $('stylerow').style.opacity = st.titles ? 1 : .45;
-  $('fontrow').style.opacity = st.titles ? 1 : .45;
+  $('titleopts').style.display = st.titles ? 'grid' : 'none';
   for (const s2 of ['caption', 'placard']) $('style-' + s2).classList.toggle('on', (st.titleStyle || 'caption') === s2);
   const clk = st.clock || 'off';
   for (const c2 of ['off', 'top-right', 'bottom-right']) $('clock-' + c2).classList.toggle('on', clk === c2);
@@ -1068,7 +1145,9 @@ function render() {
   showAlbums(st);
   showLive(st.liveRemote);
   $('ghnow').textContent = st.githubRepo || 'not set';
+  autoOpenFold('ghfold', !!st.githubRepo);
   $('imnow').textContent = im.url && im.albums ? im.albums + (im.albums === 1 ? ' album' : ' albums') : 'not set';
+  autoOpenFold('imfold', !!(im.url && im.albums));
   $('imoff').style.display = im.url ? '' : 'none';
   if (!imPicked.size && im.albumIds) imPicked = new Set(im.albumIds);
   if (!$('imurl').value && document.activeElement !== $('imurl')) $('imurl').value = im.url || '';
