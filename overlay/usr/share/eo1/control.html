@@ -223,8 +223,11 @@
   <div class="tabpane" id="pane-photos">
     <section class="card">
       <label class="line"><span>Your pictures on EO1</span><span class="muted" id="upcount"></span></label>
-      <input class="text-in" id="upalbum" list="albumdl" placeholder="Upload to album (blank = Your pictures)" autocomplete="off">
-      <datalist id="albumdl"></datalist>
+      <div style="display:grid;gap:6px">
+        <label class="muted" for="upalbumsel">Upload to album</label>
+        <select id="upalbumsel" onchange="onAlbumPick('upalbum')"></select>
+        <input class="text-in" id="upalbumnew" maxlength="60" placeholder="New album name" style="display:none" autocomplete="off">
+      </div>
       <div class="dropzone" id="dropzone">
         <label class="file">＋ Add pictures<input type="file" id="upfile" accept="image/*,.heic,.heif" multiple onchange="upload(this.files, this)"></label>
         <div class="muted" id="upstatus">Tap a photo below to show, edit, or delete · use Select for bulk actions</div>
@@ -242,9 +245,12 @@
             <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="clearUpSelect()">Clear</button>
           </div>
         </div>
-        <div style="display:flex;gap:8px">
-          <input class="text-in" id="upbulkalb" list="albumdl" placeholder="Move to album (blank = Your pictures)" style="flex:1" autocomplete="off">
-          <button class="primary" style="min-height:44px;padding:8px 14px" onclick="bulkMove()">Move</button>
+        <div style="display:grid;gap:6px">
+          <div style="display:flex;gap:8px">
+            <select id="upbulkalbsel" style="flex:1" aria-label="Move to album" onchange="onAlbumPick('upbulkalb')"></select>
+            <button class="primary" style="min-height:44px;padding:8px 14px" onclick="bulkMove()">Move</button>
+          </div>
+          <input class="text-in" id="upbulkalbnew" maxlength="60" placeholder="New album name" style="display:none" autocomplete="off">
         </div>
         <div class="switch">
           <button onclick="bulkFit('contain')">Fit</button>
@@ -493,8 +499,9 @@
     <input class="text-in" id="upmtitle" maxlength="80" placeholder="Artwork title">
     <label class="muted">Subtitle / Artist / Year (shown on Museum placard)</label>
     <input class="text-in" id="upmartist" maxlength="80" placeholder="Optional">
-    <label class="muted">Album</label>
-    <input class="text-in" id="upmalbum" list="albumdl" maxlength="60" placeholder="Your pictures">
+    <label class="muted" for="upmalbumsel">Album</label>
+    <select id="upmalbumsel" onchange="onAlbumPick('upmalbum')"></select>
+    <input class="text-in" id="upmalbumnew" maxlength="60" placeholder="New album name" style="display:none" autocomplete="off">
     <label class="muted">Framing</label>
     <div class="switch">
       <button id="upmfit-auto" onclick="pickModalFit('auto')">Default</button>
@@ -890,11 +897,57 @@ async function prepareUploadImage(file) {
   }
 }
 
+let customAlbums = [], lastAlbumSelKey = '';
+function fillAlbumSelect(prefix, names) {
+  const sel = $(prefix + 'sel'), inp = $(prefix + 'new');
+  const prev = sel.value;
+  sel.innerHTML = `<option value="">Your pictures</option>`
+    + names.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('')
+    + `<option value="__new__">＋ New album…</option>`;
+  if (prev === '__new__' || names.includes(prev) || prev === '') sel.value = prev;
+  else sel.value = '';
+  inp.style.display = sel.value === '__new__' ? '' : 'none';
+}
+function syncAlbumSelects(names) {
+  const clean = [...new Set(names.filter(a => a && a !== 'Your pictures'))]
+    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const key = JSON.stringify(clean);
+  if (key === lastAlbumSelKey && $('upalbumsel').options.length) return;
+  lastAlbumSelKey = key;
+  customAlbums = clean;
+  for (const p of ['upalbum', 'upbulkalb', 'upmalbum']) fillAlbumSelect(p, clean);
+}
+function onAlbumPick(prefix) {
+  const sel = $(prefix + 'sel'), inp = $(prefix + 'new');
+  if (sel.value === '__new__') { inp.style.display = ''; inp.focus(); }
+  else { inp.style.display = 'none'; inp.value = ''; }
+}
+function setAlbumPick(prefix, val) {
+  const sel = $(prefix + 'sel'), inp = $(prefix + 'new');
+  const v = (!val || val === 'Your pictures') ? '' : val;
+  if ([...sel.options].some(o => o.value === v)) {
+    sel.value = v; inp.style.display = 'none'; inp.value = '';
+  } else {
+    sel.value = '__new__'; inp.style.display = ''; inp.value = v;
+  }
+}
+function readAlbumPick(prefix) {
+  const sel = $(prefix + 'sel'), inp = $(prefix + 'new');
+  if (sel.value === '__new__') {
+    const name = (inp.value || '').trim();
+    return name ? {ok: true, value: name} : {ok: false, value: ''};
+  }
+  return {ok: true, value: sel.value};
+}
+syncAlbumSelects([]);
+
 async function upload(files, input) {
   const list = [...(files || [])].filter(f => f && f.size > 0);
   if (!list.length) return;
+  const picked = readAlbumPick('upalbum');
+  if (!picked.ok) { toast('Type a name for the new album'); $('upalbumnew').focus(); if (input) input.value = ''; return; }
+  const alb = picked.value;
   if (input) input.disabled = true;
-  const alb = ($('upalbum').value || '').trim();
   const prog = $('upprog'), bar = $('upbar'), stat = $('upstatus');
   prog.style.display = 'block'; bar.style.width = '4%';
   let i = 0, ok = 0;
@@ -919,6 +972,7 @@ async function upload(files, input) {
     : `Added ${ok} of ${list.length} pictures`;
   setTimeout(() => { prog.style.display = 'none'; bar.style.width = '0%'; }, 1600);
   if (input) { input.disabled = false; input.value = ''; }
+  if (ok && alb && !customAlbums.includes(alb)) { syncAlbumSelects([...customAlbums, alb]); setAlbumPick('upalbum', alb); }
   refresh(true);
 }
 
@@ -942,7 +996,7 @@ function openUploadModal(id) {
   $('upmimg').src = '/?' + new URLSearchParams({cmd: 'uploadThumb', id, token: T});
   $('upmtitle').value = u.title || '';
   $('upmartist').value = u.artist || '';
-  $('upmalbum').value = u.album || '';
+  setAlbumPick('upmalbum', u.album || '');
   pickModalFit(u.fit || 'auto');
   const isHid = (st.hidden || []).some(h => h.id === 'local-up-' + id);
   $('upmhide').textContent = isHid ? 'Show again' : 'Hide';
@@ -957,11 +1011,13 @@ async function showUploadNow() {
 }
 async function saveUploadModal() {
   if (!modalUpId) return;
+  const picked = readAlbumPick('upmalbum');
+  if (!picked.ok) { toast('Type a name for the new album'); $('upmalbumnew').focus(); return; }
   await cmd('updateUpload', {
     id: modalUpId,
     title: $('upmtitle').value,
     artist: $('upmartist').value,
-    album: $('upmalbum').value,
+    album: picked.value,
     fit: modalFit,
   });
   closeUploadModal();
@@ -1003,9 +1059,11 @@ function selectAllVisible() {
 function clearUpSelect() { upSelected.clear(); render(); }
 async function bulkMove() {
   if (!upSelected.size) { toast('Tap pictures to select them first'); return; }
-  const alb = ($('upbulkalb').value || '').trim();
-  await cmd('bulkUploads', {action: 'move', ids: JSON.stringify([...upSelected]), album: alb});
+  const picked = readAlbumPick('upbulkalb');
+  if (!picked.ok) { toast('Type a name for the new album'); $('upbulkalbnew').focus(); return; }
+  await cmd('bulkUploads', {action: 'move', ids: JSON.stringify([...upSelected]), album: picked.value});
   upSelected.clear(); upSelecting = false;
+  setAlbumPick('upbulkalb', '');
 }
 async function bulkFit(fit) {
   if (!upSelected.size) { toast('Tap pictures to select them first'); return; }
@@ -1095,7 +1153,7 @@ function render() {
     ? (upFilter === '__all__' ? `${ups.length} ${ups.length === 1 ? 'picture' : 'pictures'}` : `${shownUps.length} of ${ups.length}`)
     : '';
   const albNames = [...new Set([...(st.albums || []).map(a => a.key), ...upAlbs].filter(Boolean))];
-  $('albumdl').innerHTML = albNames.map(a => `<option value="${esc(a)}"></option>`).join('');
+  syncAlbumSelects(albNames);
   const uploadsKey = JSON.stringify([
     shownUps.map(u => [u.id, u.title, u.album, u.artist, u.fit]),
     [...hiddenIds], upSelecting, [...upSelected].sort(),
