@@ -89,7 +89,8 @@
   .changing .row3 button, .changing #liveBr { opacity: .45; pointer-events: none; }
   .sheet { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
   .sheet button { aspect-ratio: 9/16; min-height: 0; padding: 0; border-radius: 8px; background-repeat: no-repeat;
-                  border: 2px solid transparent; }
+                  background-origin: padding-box; background-clip: padding-box; background-color: #14110f;
+                  border: 2px solid transparent; overflow: hidden; }
   .sheet button.on { border-color: var(--accent); }
   .sheet button { position: relative; }
   .sheet button.pick { border-color: var(--accent); }
