@@ -1351,7 +1351,7 @@ class H(BaseHTTPRequestHandler):
             ok, msg = pairing.add(body)
             return self.reply(200 if ok else 400, msg)
         if u.path == "/upload":                   # a picture from the control page: the raw file as the body
-            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
             c = conf()
             if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
                 return self.reply(403, "Invalid token")
@@ -1370,7 +1370,7 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, "Saved: " + e["title"], {"upload": e})
             except Exception as ex:  # noqa - not a picture, storage missing
                 return self.reply(400, "Could not save the picture: %s" % ex)
-        form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace")) if 0 < n < 65536 else {}
+        form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"), keep_blank_values=True) if 0 < n < 65536 else {}
         self.handle_cmd({k: v[0] for k, v in form.items()})
 
     def do_GET(self):
@@ -1378,7 +1378,7 @@ class H(BaseHTTPRequestHandler):
 
     def handle_cmd(self, extra):
         u = urllib.parse.urlparse(self.path)
-        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
         q.update(extra)
         c = conf()
         cmd = q.get("cmd", "")

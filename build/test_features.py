@@ -158,6 +158,29 @@ class UploadAndAlbumTests(unittest.TestCase):
                 lim = Image.open(io.BytesIO(base64.b64decode(land["img"])))
                 self.assertEqual(lim.size, (3 * 224, 2 * 128))
 
+    def test_update_upload_clears_blank_album_and_artist(self):
+        with tempfile.TemporaryDirectory() as d:
+            ups = os.path.join(d, "uploads")
+            os.makedirs(ups)
+            idx = [{"id": "3001", "title": "Moraine Lake", "album": "Canada", "artist": "Test", "added": 1}]
+            with open(os.path.join(ups, "index.json"), "w", encoding="utf-8") as f:
+                json.dump(idx, f)
+            replies = []
+            h = agent_mod.H.__new__(agent_mod.H)
+            h.path = "/?cmd=updateUpload&token=eo1&id=3001&title=Moraine+Lake&artist=&album=&fit=cover"
+            h.reply = lambda code, text, extra=None, **kw: replies.append((code, text, extra))
+            with mock.patch.object(agent_mod, "UPLOADS", ups), \
+                 mock.patch.object(agent_mod, "conf", return_value={"token": "eo1"}), \
+                 mock.patch.object(agent_mod, "player_local_cmd"), \
+                 mock.patch.object(agent_mod, "end_welcome"):
+                h.handle_cmd({})
+            self.assertEqual(replies[0][0], 200)
+            with open(os.path.join(ups, "index.json"), encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertNotIn("album", saved[0])
+            self.assertNotIn("artist", saved[0])
+            self.assertEqual(saved[0]["fit"], "cover")
+
 
 class PlayerDisplayAndSlideshowTests(unittest.TestCase):
     def test_fill_cover_crops_landscape_to_portrait_full_bleed(self):
