@@ -92,6 +92,39 @@ class UploadAndAlbumTests(unittest.TestCase):
                     self.assertEqual(albs["Travel"]["source"], "phone")
                     self.assertEqual(albs["Travel"]["count"], 1)
 
+    def test_bulk_uploads_move_fit_and_delete(self):
+        with tempfile.TemporaryDirectory() as d:
+            ups = os.path.join(d, "uploads")
+            os.makedirs(ups)
+            idx = [
+                {"id": "1001", "title": "A", "added": 1},
+                {"id": "1002", "title": "B", "added": 2},
+                {"id": "1003", "title": "C", "album": "Old", "added": 3},
+            ]
+            for e in idx:
+                with open(os.path.join(ups, e["id"] + ".jpg"), "wb") as f:
+                    f.write(b"jpg")
+            with open(os.path.join(ups, "index.json"), "w", encoding="utf-8") as f:
+                json.dump(idx, f)
+            with mock.patch.object(agent_mod, "UPLOADS", ups):
+                self.assertEqual(agent_mod.bulk_uploads(["1001", "1002", "bad"], "move", album="Landscapes"), 2)
+                after_move = {e["id"]: e for e in agent_mod.uploads_index()}
+                self.assertEqual(after_move["1001"]["album"], "Landscapes")
+                self.assertEqual(after_move["1002"]["album"], "Landscapes")
+                self.assertEqual(after_move["1003"]["album"], "Old")
+
+                self.assertEqual(agent_mod.bulk_uploads(["1003"], "move", album=""), 1)
+                self.assertNotIn("album", {e["id"]: e for e in agent_mod.uploads_index()}["1003"])
+
+                self.assertEqual(agent_mod.bulk_uploads(["1001", "1003"], "fit", fit="cover"), 2)
+                after_fit = {e["id"]: e for e in agent_mod.uploads_index()}
+                self.assertEqual(after_fit["1001"]["fit"], "cover")
+                self.assertEqual(after_fit["1003"]["fit"], "cover")
+
+                self.assertEqual(agent_mod.bulk_uploads(["1002"], "delete"), 1)
+                self.assertFalse(os.path.exists(os.path.join(ups, "1002.jpg")))
+                self.assertEqual([e["id"] for e in agent_mod.uploads_index()], ["1001", "1003"])
+
 
 class PlayerDisplayAndSlideshowTests(unittest.TestCase):
     def test_fill_cover_crops_landscape_to_portrait_full_bleed(self):

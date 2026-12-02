@@ -611,6 +611,49 @@ def save_upload(data, name, album="", artist="", fit="auto", title=""):
     return entry
 
 
+def bulk_uploads(ids, action, album="", fit="auto"):
+    """Apply an atomic bulk action ('move', 'fit', or 'delete') to uploaded picture IDs. Returns affected count."""
+    wanted = {str(i) for i in ids if isinstance(i, str) and i.isdigit()}
+    if not wanted:
+        return 0
+    with UPLOADS_LOCK:
+        items = uploads_index()
+        changed = 0
+        if action == "delete":
+            keep = []
+            for e in items:
+                if e.get("id") in wanted:
+                    changed += 1
+                    try:
+                        os.remove(os.path.join(UPLOADS, e["id"] + ".jpg"))
+                    except OSError:
+                        pass
+                else:
+                    keep.append(e)
+            if changed:
+                uploads_save(keep)
+            return changed
+        clean_alb = _clean_text(album, 60)
+        clean_fit = _clean_fit(fit)
+        for e in items:
+            if e.get("id") not in wanted:
+                continue
+            changed += 1
+            if action == "move":
+                if clean_alb and clean_alb != PHONE_ALBUM:
+                    e["album"] = clean_alb
+                else:
+                    e.pop("album", None)
+            elif action == "fit":
+                if clean_fit != "auto":
+                    e["fit"] = clean_fit
+                else:
+                    e.pop("fit", None)
+        if changed:
+            uploads_save(items)
+        return changed
+
+
 HIDDEN = "/media/eo1gallery/hidden.json"        # items hidden from the phone: [{"id", "title"}], kept on the frame
 
 
@@ -1542,6 +1585,31 @@ class H(BaseHTTPRequestHandler):
                 uploads_save(items)
             player_local_cmd("refresh")
             return self.reply(200, "Saved: " + found.get("title", ""), {"upload": found})
+        if cmd == "bulkUploads":                 # multi-select move to album, change fit, or delete uploaded photos
+            action = q.get("action", "")
+            if action not in ("move", "fit", "delete"):
+                return self.reply(400, "action: move, fit or delete")
+            try:
+                ids = json.loads(q.get("ids", "[]"))
+                if not isinstance(ids, list) or len(ids) > 500:
+                    raise ValueError
+            except ValueError:
+                return self.reply(400, "ids: JSON array of picture ids")
+            album = q.get("album", "")
+            fit = q.get("fit", "auto")
+            n = bulk_uploads(ids, action, album=album, fit=fit)
+            if not n:
+                return self.reply(404, "no matching pictures")
+            player_local_cmd("refresh")
+            noun = "picture" if n == 1 else "pictures"
+            if action == "move":
+                dest = _clean_text(album, 60) or PHONE_ALBUM
+                msg = "Moved %d %s to %s" % (n, noun, dest)
+            elif action == "fit":
+                msg = "Updated framing for %d %s" % (n, noun)
+            else:
+                msg = "Deleted %d %s" % (n, noun)
+            return self.reply(200, msg, {"count": n})
         if cmd == "pin":                         # freeze/unfreeze the slideshow on the current picture
             v = q.get("value", "toggle").lower()
             with SETTINGS_LOCK:

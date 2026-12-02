@@ -105,6 +105,14 @@
   body.landscape .thumb img { aspect-ratio: 16/9; }
   body.landscape .modal-head { grid-template-columns: 124px 1fr; }
   body.landscape .modal-head img { width: 124px; aspect-ratio: 16/9; }
+  .thumb.sel img { outline: 3px solid var(--accent); outline-offset: -3px; }
+  .thumb .sel-dot { position: absolute; top: 6px; left: 6px; width: 24px; height: 24px; border-radius: 999px;
+                    border: 2px solid rgba(255,255,255,.85); background: rgba(0,0,0,.55); color: var(--accent-ink);
+                    display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700;
+                    pointer-events: none; }
+  .thumb.sel .sel-dot { background: var(--accent); border-color: var(--accent); }
+  .bulkbar { background: #261f1a; border: 1px solid var(--line); border-radius: 12px; padding: 10px;
+             display: grid; gap: 8px; }
 </style>
 </head>
 <body>
@@ -311,6 +319,28 @@
       <label class="file">＋ Add pictures<input type="file" id="upfile" accept="image/*,.heic,.heif" multiple onchange="upload(this.files, this)"></label>
       <div class="muted" id="upstatus">Tap to choose or drag &amp; drop photos here (tap any thumbnail below to show or edit)</div>
       <div class="prog" id="upprog"><i id="upbar"></i></div>
+    </div>
+    <div id="uptools" style="display:none;gap:8px;align-items:center">
+      <select id="upfilter" style="flex:1" onchange="setUpFilter(this.value)"></select>
+      <button id="upselbtn" style="min-height:44px;padding:8px 14px" onclick="toggleUpSelect()">Select</button>
+    </div>
+    <div id="upbulk" class="bulkbar" style="display:none">
+      <div class="line">
+        <span id="upselcount" style="font-weight:600">0 selected</span>
+        <div style="display:flex;gap:6px">
+          <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="selectAllVisible()">Select all</button>
+          <button style="min-height:34px;padding:4px 10px;font-size:13px" onclick="clearUpSelect()">Clear</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <input class="text-in" id="upbulkalb" list="albumdl" placeholder="Move to album (blank = Your pictures)" style="flex:1" autocomplete="off">
+        <button class="primary" style="min-height:44px;padding:8px 14px" onclick="bulkMove()">Move</button>
+      </div>
+      <div class="switch">
+        <button onclick="bulkFit('contain')">Fit</button>
+        <button onclick="bulkFit('cover')">Fill</button>
+        <button class="danger" onclick="bulkDelete()">Delete</button>
+      </div>
     </div>
     <div class="grid" id="uploads"></div>
   </section>
@@ -865,6 +895,46 @@ async function delUploadModal() {
   await cmd('deleteUpload', {id});
 }
 
+let upFilter = '__all__', upSelecting = false, upSelected = new Set(), lastUpFilterKey = '';
+function upAlbumName(u) { return (u && u.album) ? u.album : 'Your pictures'; }
+function visibleUploads() {
+  const ups = st.uploads || [];
+  return upFilter === '__all__' ? ups : ups.filter(u => upAlbumName(u) === upFilter);
+}
+function setUpFilter(v) { upFilter = v || '__all__'; render(); }
+function toggleUpSelect() {
+  upSelecting = !upSelecting;
+  if (!upSelecting) upSelected.clear();
+  render();
+}
+function togglePickUpload(id) {
+  if (upSelected.has(id)) upSelected.delete(id); else upSelected.add(id);
+  render();
+}
+function selectAllVisible() {
+  for (const u of visibleUploads()) upSelected.add(u.id);
+  render();
+}
+function clearUpSelect() { upSelected.clear(); render(); }
+async function bulkMove() {
+  if (!upSelected.size) { toast('Tap pictures to select them first'); return; }
+  const alb = ($('upbulkalb').value || '').trim();
+  await cmd('bulkUploads', {action: 'move', ids: JSON.stringify([...upSelected]), album: alb});
+  upSelected.clear(); upSelecting = false;
+}
+async function bulkFit(fit) {
+  if (!upSelected.size) { toast('Tap pictures to select them first'); return; }
+  await cmd('bulkUploads', {action: 'fit', ids: JSON.stringify([...upSelected]), fit});
+  upSelected.clear(); upSelecting = false;
+}
+async function bulkDelete() {
+  if (!upSelected.size) { toast('Tap pictures to select them first'); return; }
+  const n = upSelected.size;
+  if (!confirm(`Remove ${n} selected ${n === 1 ? 'picture' : 'pictures'} from EO1?`)) return;
+  await cmd('bulkUploads', {action: 'delete', ids: JSON.stringify([...upSelected])});
+  upSelected.clear(); upSelecting = false;
+}
+
 async function hideNow() {
   const s = st.showing || {};
   if (!String(s.id || '').startsWith('local-')) { toast('Only gallery pictures can be hidden here'); return; }
@@ -917,21 +987,49 @@ function render() {
     (st.nightCap < 255 ? 'Evening and night: never above ' + pct(st.nightCap) + ' (night limit in eo1.txt); higher settings look the same until morning.' : '');
   const ups = st.uploads || [];
   const hiddenIds = new Set((st.hidden || []).map(h => h.id));
-  $('upcount').textContent = ups.length ? ups.length + (ups.length === 1 ? ' picture' : ' pictures') : '';
-  const albNames = [...new Set((st.albums || []).map(a => a.key).filter(Boolean))];
+  const upIdSet = new Set(ups.map(u => u.id));
+  for (const id of [...upSelected]) { if (!upIdSet.has(id)) upSelected.delete(id); }
+  const albCounts = {};
+  for (const u of ups) { const a = upAlbumName(u); albCounts[a] = (albCounts[a] || 0) + 1; }
+  const upAlbs = Object.keys(albCounts).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  if (upFilter !== '__all__' && !albCounts[upFilter]) upFilter = '__all__';
+  $('uptools').style.display = ups.length ? 'flex' : 'none';
+  $('upbulk').style.display = ups.length && upSelecting ? 'grid' : 'none';
+  $('upselbtn').textContent = upSelecting ? 'Done' : 'Select';
+  $('upselbtn').classList.toggle('on', upSelecting);
+  $('upselcount').textContent = upSelected.size + ' selected';
+  const fKey = JSON.stringify([ups.length, upAlbs.map(a => [a, albCounts[a]]), upFilter]);
+  if (fKey !== lastUpFilterKey) {
+    lastUpFilterKey = fKey;
+    $('upfilter').innerHTML = `<option value="__all__">All albums (${ups.length})</option>`
+      + upAlbs.map(a => `<option value="${esc(a)}">${esc(a)} (${albCounts[a]})</option>`).join('');
+    $('upfilter').value = upFilter;
+  }
+  const shownUps = visibleUploads();
+  $('upcount').textContent = ups.length
+    ? (upFilter === '__all__' ? `${ups.length} ${ups.length === 1 ? 'picture' : 'pictures'}` : `${shownUps.length} of ${ups.length}`)
+    : '';
+  const albNames = [...new Set([...(st.albums || []).map(a => a.key), ...upAlbs].filter(Boolean))];
   $('albumdl').innerHTML = albNames.map(a => `<option value="${esc(a)}"></option>`).join('');
-  const uploadsKey = JSON.stringify([ups.map(u => [u.id, u.title, u.album, u.artist, u.fit]), [...hiddenIds]]);
+  const uploadsKey = JSON.stringify([
+    shownUps.map(u => [u.id, u.title, u.album, u.artist, u.fit]),
+    [...hiddenIds], upSelecting, [...upSelected].sort(),
+  ]);
   if (uploadsKey !== lastUploadsKey) {
     lastUploadsKey = uploadsKey;
     const tokQ = encodeURIComponent(T);
-    $('uploads').innerHTML = ups.slice().reverse().map(u => {
+    $('uploads').innerHTML = shownUps.slice().reverse().map(u => {
       const idQ = encodeURIComponent(u.id), idJs = esc(JSON.stringify(u.id));
       const isHid = hiddenIds.has('local-up-' + u.id);
+      const isSel = upSelecting && upSelected.has(u.id);
       const cap = esc(u.title || '');
-      return `<div class="thumb${isHid ? ' is-hidden' : ''}" onclick='openUploadModal(${idJs})' title="${cap}">`
+      const clickFn = upSelecting ? `togglePickUpload(${idJs})` : `openUploadModal(${idJs})`;
+      return `<div class="thumb${isHid ? ' is-hidden' : ''}${isSel ? ' sel' : ''}" onclick='${clickFn}' title="${cap}">`
         + `<img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt="">`
+        + (upSelecting ? `<span class="sel-dot">${isSel ? '✓' : ''}</span>` : '')
         + (isHid ? '<span class="hidden-tag">hidden</span>' : `<span class="up-cap">${cap}</span>`)
-        + `<button onclick='event.stopPropagation(); delUpload(${idJs})'>✕</button></div>`;
+        + (upSelecting ? '' : `<button onclick='event.stopPropagation(); delUpload(${idJs})'>✕</button>`)
+        + `</div>`;
     }).join('');
   }
   $('titles-on').classList.toggle('on', !!st.titles); $('titles-off').classList.toggle('on', !st.titles);
