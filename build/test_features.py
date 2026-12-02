@@ -125,6 +125,39 @@ class UploadAndAlbumTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(ups, "1002.jpg")))
                 self.assertEqual([e["id"] for e in agent_mod.uploads_index()], ["1001", "1003"])
 
+    def test_album_sheet_mcu_aligned_and_landscape(self):
+        import base64
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            ups = os.path.join(d, "uploads")
+            os.makedirs(ups)
+            colors = [(220, 20, 20), (20, 220, 20), (20, 20, 220), (220, 220, 20), (220, 20, 220)]
+            idx = []
+            for n, rgb in enumerate(colors, 1):
+                iid = str(2000 + n)
+                Image.new("RGB", (400, 300), rgb).save(os.path.join(ups, iid + ".jpg"), "JPEG", quality=95)
+                idx.append({"id": iid, "title": "P%d" % n, "album": "Mix", "added": n})
+            with open(os.path.join(ups, "index.json"), "w", encoding="utf-8") as f:
+                json.dump(idx, f)
+            with mock.patch.object(agent_mod, "UPLOADS", ups), \
+                 mock.patch.object(agent_mod, "SHEET_DIR", d):
+                port = agent_mod.album_sheet("Mix", landscape=False)
+                self.assertEqual((port["cols"], port["w"], port["h"]), (4, 128, 224))
+                self.assertEqual(port["w"] % 16, 0)
+                self.assertEqual(port["h"] % 16, 0)
+                pim = Image.open(io.BytesIO(base64.b64decode(port["img"])))
+                self.assertEqual(pim.size, (4 * 128, 2 * 224))
+                # Edge pixels inside cell 0 (red) and cell 1 (green) must not bleed across the seam
+                self.assertGreater(pim.getpixel((127, 100))[0], 180)
+                self.assertLess(pim.getpixel((127, 100))[1], 60)
+                self.assertGreater(pim.getpixel((128, 100))[1], 180)
+                self.assertLess(pim.getpixel((128, 100))[0], 60)
+
+                land = agent_mod.album_sheet("Mix", landscape=True)
+                self.assertEqual((land["cols"], land["w"], land["h"]), (3, 224, 128))
+                lim = Image.open(io.BytesIO(base64.b64decode(land["img"])))
+                self.assertEqual(lim.size, (3 * 224, 2 * 128))
+
 
 class PlayerDisplayAndSlideshowTests(unittest.TestCase):
     def test_fill_cover_crops_landscape_to_portrait_full_bleed(self):

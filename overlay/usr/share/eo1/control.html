@@ -75,7 +75,8 @@
   .status dd { margin: 0; }
   .sheet { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
   .sheet button { position: relative; aspect-ratio: 9/16; min-height: 0; padding: 0; border-radius: 8px;
-                  background-repeat: no-repeat; border: 2px solid transparent; }
+                  background-repeat: no-repeat; background-origin: padding-box; background-clip: padding-box;
+                  background-color: #14110f; border: 2px solid transparent; overflow: hidden; }
   .sheet button.on, .sheet button.pick { border-color: var(--accent); }
   .sheet button.pick::after { content: ""; position: absolute; inset: 0; margin: auto; width: 26px; height: 26px;
                               border-radius: 50%; border: 3px solid rgba(255,255,255,.3); border-top-color: #fff;
@@ -490,31 +491,35 @@ async function setAlbums(list) {
   }
 }
 // the picture browser: open next time if you had it open, otherwise only on a tap
-let browseOpen = false, browseAuto = false, sheetFor = '';
+let browseOpen = false, browseAuto = false, sheetFor = '', sheetLand = null;
 try { browseOpen = localStorage.getItem('eo1browse') === '1'; } catch (e) {}
 function browseToggle() {
   browseOpen = !browseOpen; browseAuto = true;                    // opened by hand: no second automatic opening
   try { localStorage.setItem('eo1browse', browseOpen ? '1' : '0'); } catch (e) {}
   if (browseOpen) browse();
-  else { $('sheet').innerHTML = ''; $('sheetmsg').textContent = ''; $('browsebtn').textContent = 'Show pictures'; sheetFor = ''; }
+  else { $('sheet').innerHTML = ''; $('sheetmsg').textContent = ''; $('browsebtn').textContent = 'Show pictures'; sheetFor = ''; sheetLand = null; }
 }
 async function browse() {
   const album = $('browsealbum').value;
   if (!album) return;
+  const land = document.body.classList.contains('landscape');
   $('browsebtn').textContent = 'Hide pictures';
   $('sheetmsg').textContent = 'Loading the pictures...'; $('sheet').innerHTML = '';
   try {
-    const sh = await call('albumSheet', {album});
+    const sh = await call('albumSheet', {album, landscape: land ? '1' : '0'});
     if ($('browsealbum').value !== album || !browseOpen) return;   // changed meanwhile
     if (!isB64(sh.img)) { $('sheetmsg').textContent = 'Invalid preview image'; return; }
-    const url = 'data:image/jpeg;base64,' + sh.img, rows = Math.ceil(sh.items.length / sh.cols);
+    const cols = sh.cols || 4, w = sh.w || 128, h = sh.h || 224;
+    const url = 'data:image/jpeg;base64,' + sh.img, rows = Math.ceil(sh.items.length / cols);
+    $('sheet').style.gridTemplateColumns = 'repeat(' + cols + ', 1fr)';
     $('sheet').innerHTML = sh.items.map((it, n) => {
-      const x = (n % sh.cols) * 100 / Math.max(1, sh.cols - 1), y = rows > 1 ? Math.floor(n / sh.cols) * 100 / (rows - 1) : 0;
+      const x = (n % cols) * 100 / Math.max(1, cols - 1), y = rows > 1 ? Math.floor(n / cols) * 100 / (rows - 1) : 0;
       return `<button data-id="${esc(it.id)}" title="${esc(it.title)}" aria-label="${esc(it.title || 'picture')}"
-        style="background-image:url(${url});background-size:${sh.cols * 100}% ${rows * 100}%;background-position:${x}% ${y}%"
+        style="aspect-ratio:${w}/${h};background-image:url(${url});background-size:${cols * 100}% ${rows * 100}%;background-position:${x}% ${y}%"
         onclick="pick(this)"></button>`;
     }).join('');
     sheetFor = album;
+    sheetLand = land;
     $('sheetmsg').textContent = sh.items.length + ' pictures in ' + album + '. Tap one to show it.';
     markSheet();
   } catch (e) { $('sheetmsg').textContent = e.message; }
@@ -1043,6 +1048,7 @@ function render() {
   const rot = st.rotate == null ? 90 : Number(st.rotate);
   const land = rot === 0 || rot === 180;
   document.body.classList.toggle('landscape', land);
+  if (browseOpen && sheetFor && sheetLand !== null && sheetLand !== land) browse();
   for (const r of [90, 270, 0, 180]) $('rot-' + r).classList.toggle('on', rot === r);
   $('rotnote').textContent = land ? '1920×1080 horizontal' : '1080×1920 vertical';
   $('framenote').textContent = land ? "when a picture doesn't match 16:9" : "when a picture doesn't match 9:16";

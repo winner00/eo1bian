@@ -727,11 +727,18 @@ def album_items(album=None):
     return [x for x in out if album is None or x[2] == album]
 
 
-SHEET_COLS, SHEET_W, SHEET_H = 4, 120, 213       # an album's contact sheet: 4 across, 9:16 cells
+# Contact sheet cell dimensions are multiples of 16 so every tile seam lands on a JPEG 16x16 MCU boundary
+# (preventing chroma/DCT ringing from bleeding across neighboring thumbnails).
+SHEET_COLS, SHEET_W, SHEET_H = 4, 128, 224            # portrait: 4 across, ~9:16 cells
+SHEET_LAND_COLS, SHEET_LAND_W, SHEET_LAND_H = 3, 224, 128  # landscape: 3 across, ~16:9 cells
 
 
-def _evict_sheet_cache(keep_path, run_dir="/run"):
+SHEET_DIR = "/run"
+
+
+def _evict_sheet_cache(keep_path, run_dir=None):
     """Keep at most SHEET_MAX_CACHE cached album contact sheets in /run (tmpfs)."""
+    run_dir = SHEET_DIR if run_dir is None else run_dir
     sheets = []
     for p in glob.glob(os.path.join(run_dir, "eo1-sheet-*.jpg")):
         try:
@@ -747,30 +754,32 @@ def _evict_sheet_cache(keep_path, run_dir="/run"):
                 pass
 
 
-def album_sheet(album, limit=80):
-    """One JPEG with small pictures of an album (for the live remote's picture browser) and the ids in its order.
-    Cached in /run until the album changes."""
+def album_sheet(album, limit=80, landscape=False):
+    """One JPEG with small pictures of an album (for the picture browser) and the ids in its order.
+    Cached in /run until the album or cell geometry changes."""
     import base64
     import hashlib
     from PIL import Image, ImageOps
+    cols, w, h = (SHEET_LAND_COLS, SHEET_LAND_W, SHEET_LAND_H) if landscape else (SHEET_COLS, SHEET_W, SHEET_H)
     items = album_items(album)[:limit]
-    key = hashlib.sha1(json.dumps([album] + [i[0] for i in items]).encode()).hexdigest()[:16]
-    cache = "/run/eo1-sheet-%s.jpg" % key
+    key = hashlib.sha1(json.dumps([album, cols, w, h] + [i[0] for i in items]).encode()).hexdigest()[:16]
+    cache = os.path.join(SHEET_DIR, "eo1-sheet-%s.jpg" % key)
     with SHEET_LOCK:
         if not os.path.exists(cache):
-            rows = max(1, (len(items) + SHEET_COLS - 1) // SHEET_COLS)
-            sheet = Image.new("RGB", (SHEET_COLS * SHEET_W, rows * SHEET_H), (20, 17, 15))
+            rows = max(1, (len(items) + cols - 1) // cols)
+            sheet = Image.new("RGB", (cols * w, rows * h), (20, 17, 15))
             for n, (_, _, _, path) in enumerate(items):
                 try:
                     im = Image.open(path)
-                    im.draft("RGB", (SHEET_W * 2, SHEET_H * 2))
-                    im = ImageOps.fit(im.convert("RGB"), (SHEET_W, SHEET_H))
-                    sheet.paste(im, ((n % SHEET_COLS) * SHEET_W, (n // SHEET_COLS) * SHEET_H))
+                    im.draft("RGB", (w * 2, h * 2))
+                    im = ImageOps.exif_transpose(im)
+                    im = ImageOps.fit(im.convert("RGB"), (w, h))
+                    sheet.paste(im, ((n % cols) * w, (n // cols) * h))
                 except Exception:  # noqa: BLE001 - one unreadable picture leaves its cell dark
                     pass
             tmp = cache + ".tmp"
             try:
-                sheet.save(tmp, "JPEG", quality=62)
+                sheet.save(tmp, "JPEG", quality=68, subsampling=0)
                 os.replace(tmp, cache)
             except Exception:
                 try:
@@ -785,7 +794,7 @@ def album_sheet(album, limit=80):
             except OSError:
                 pass
         raw = open(cache, "rb").read()
-    return {"album": album, "cols": SHEET_COLS, "w": SHEET_W, "h": SHEET_H,
+    return {"album": album, "cols": cols, "w": w, "h": h,
             "items": [{"id": i[0], "title": i[1]} for i in items],
             "img": base64.b64encode(raw).decode()}
 
@@ -1745,7 +1754,8 @@ class H(BaseHTTPRequestHandler):
             # the small pictures of one album in one JPEG (the live remote's picture browser)
             if q.get("album") is None:
                 return self.reply(400, "album: an album name")
-            return self.reply(200, "Sheet", album_sheet(q["album"]))
+            land = q.get("landscape") in ("1", "true", "yes", "on")
+            return self.reply(200, "Sheet", album_sheet(q["album"], landscape=land))
         if cmd == "albums":
             # which albums the frame plays: value = a JSON list of album keys ("Your pictures" = the phone's), or "all"
             v = q.get("value", "all")
