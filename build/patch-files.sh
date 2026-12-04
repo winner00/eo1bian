@@ -25,6 +25,7 @@ etc/NetworkManager/conf.d/eo1.conf etc/modules-load.d/eo1.conf etc/udev/rules.d/
 usr/share/eo1/boot.html usr/share/eo1/control.html usr/share/eo1/manifest.webmanifest usr/share/eo1/icon.svg usr/share/eo1/icon.png usr/share/eo1/eo1bian-main.png
 usr/share/fonts/truetype/eo1bian/Inter-Medium.ttf usr/share/fonts/truetype/eo1bian/Jost-Medium.ttf
 usr/share/fonts/truetype/eo1bian/Fraunces-Soft.ttf usr/share/fonts/truetype/eo1bian/coverage.json
+usr/share/fonts/truetype/eo1bian/preview-Inter-Medium.ttf usr/share/fonts/truetype/eo1bian/preview-Jost-Medium.ttf usr/share/fonts/truetype/eo1bian/preview-Fraunces-Soft.ttf
 usr/share/fonts/truetype/eo1bian/OFL-inter.txt usr/share/fonts/truetype/eo1bian/OFL-jost.txt usr/share/fonts/truetype/eo1bian/OFL-fraunces.txt
 "
 # the patched cage (debian/build/cage-splash.py) is a build artifact in out/, not in git

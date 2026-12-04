@@ -6,7 +6,10 @@ Runs as root (backlight sysfs, nmcli). In the optional browser mode it talks to 
 on 127.0.0.1:9222 (poll / reload / load URL) and takes screenshots with grim inside the cage session of user eo1.
 Config: /etc/eo1/eo1.conf (written by eo1-config from eo1.txt on the stick).
 """
+import collections
 import glob
+import gzip
+import hashlib
 import hmac
 import io
 import json
@@ -416,6 +419,12 @@ PAGE_FILES = {                                   # the control page as an app on
     "/icon.svg": ("/usr/share/eo1/icon.svg", "image/svg+xml"),
     "/icon.png": ("/usr/share/eo1/icon.png", "image/png"),
 }
+FONT_DIR = "/usr/share/fonts/truetype/eo1bian"
+FULL_FONTS = ("Inter-Medium.ttf", "Jost-Medium.ttf", "Fraunces-Soft.ttf")
+PREVIEW_FONTS = tuple("preview-" + n for n in FULL_FONTS)
+STATIC_CACHE_MAX = 32
+_STATIC_CACHE = collections.OrderedDict()        # (path, mtime_ns, size) -> {"raw", "gz", "etag"}
+_STATIC_LOCK = threading.Lock()
 
 
 GALLERY_KEYS = ("github_repo", "github_branch", "source", "immich_url", "immich_albums")
@@ -478,17 +487,37 @@ IMMICH_URL = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-
 IMMICH_ID = re.compile(r"[0-9a-fA-F-]{36}")
 
 
-def immich_albums(url, key):
+_IMMICH_CACHE = collections.OrderedDict()        # (url, sha256(key)) -> (monotonic_ts, albums)
+_IMMICH_CACHE_LOCK = threading.Lock()
+IMMICH_CACHE_TTL = 60.0
+
+
+def _read_http_body(resp):
+    raw = resp.read()
+    if (resp.headers.get("Content-Encoding") or "").lower().strip() == "gzip":
+        raw = gzip.decompress(raw)
+    return raw
+
+
+def immich_albums(url, key, fresh=False):
     """The albums on an Immich server: [{id, name, count}] (the API key needs album.read)."""
-    req = urllib.request.Request(url.rstrip("/") + "/api/albums",
-                                 headers={"x-api-key": key, "Accept": "application/json", "User-Agent": "eo1"})
+    base = url.rstrip("/")
+    ckey = (base, hashlib.sha256(key.encode("utf-8")).hexdigest())
+    if not fresh:
+        with _IMMICH_CACHE_LOCK:
+            hit = _IMMICH_CACHE.get(ckey)
+            if hit and time.monotonic() - hit[0] < IMMICH_CACHE_TTL:
+                _IMMICH_CACHE.move_to_end(ckey)
+                return [dict(a) for a in hit[1]]
+    hdrs = {"x-api-key": key, "Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": "eo1"}
+    req = urllib.request.Request(base + "/api/albums", headers=hdrs)
     with urllib.request.urlopen(req, timeout=20) as r:
-        albums = json.loads(r.read())
+        albums = json.loads(_read_http_body(r))
     shared = []
     try:                                         # albums shared with this user too
-        req2 = urllib.request.Request(req.full_url + "?shared=true", headers=req.headers)
+        req2 = urllib.request.Request(req.full_url + "?shared=true", headers=hdrs)
         with urllib.request.urlopen(req2, timeout=20) as r:
-            shared = json.loads(r.read())
+            shared = json.loads(_read_http_body(r))
     except Exception:  # noqa: BLE001 - only the own albums then
         pass
     seen, out = set(), []
@@ -497,7 +526,13 @@ def immich_albums(url, key):
             continue
         seen.add(a.get("id"))
         out.append({"id": a.get("id"), "name": a.get("albumName") or "", "count": a.get("assetCount", 0)})
-    return sorted(out, key=lambda a: a["name"].lower())
+    out = sorted(out, key=lambda a: a["name"].lower())
+    with _IMMICH_CACHE_LOCK:
+        _IMMICH_CACHE[ckey] = (time.monotonic(), [dict(a) for a in out])
+        _IMMICH_CACHE.move_to_end(ckey)
+        while len(_IMMICH_CACHE) > 8:
+            _IMMICH_CACHE.popitem(last=False)
+    return out
 
 
 def gallery_space():
@@ -754,32 +789,32 @@ def _evict_sheet_cache(keep_path, run_dir=None):
                 pass
 
 
-def album_sheet(album, limit=80, landscape=False):
+def album_sheet(album, limit=80, landscape=False, include_img=True):
     """One JPEG with small pictures of an album (for the picture browser) and the ids in its order.
     Cached in /run until the album or cell geometry changes."""
     import base64
-    import hashlib
     from PIL import Image, ImageOps
     cols, w, h = (SHEET_LAND_COLS, SHEET_LAND_W, SHEET_LAND_H) if landscape else (SHEET_COLS, SHEET_W, SHEET_H)
     items = album_items(album)[:limit]
     key = hashlib.sha1(json.dumps([album, cols, w, h] + [i[0] for i in items]).encode()).hexdigest()[:16]
     cache = os.path.join(SHEET_DIR, "eo1-sheet-%s.jpg" % key)
+    raw = None
     with SHEET_LOCK:
         if not os.path.exists(cache):
             rows = max(1, (len(items) + cols - 1) // cols)
             sheet = Image.new("RGB", (cols * w, rows * h), (20, 17, 15))
             for n, (_, _, _, path) in enumerate(items):
                 try:
-                    im = Image.open(path)
-                    im.draft("RGB", (w * 2, h * 2))
-                    im = ImageOps.exif_transpose(im)
-                    im = ImageOps.fit(im.convert("RGB"), (w, h))
-                    sheet.paste(im, ((n % cols) * w, (n // cols) * h))
+                    with Image.open(path) as im:
+                        im.draft("RGB", (w * 2, h * 2))
+                        im = ImageOps.exif_transpose(im)
+                        im = ImageOps.fit(im.convert("RGB"), (w, h))
+                        sheet.paste(im, ((n % cols) * w, (n // cols) * h))
                 except Exception:  # noqa: BLE001 - one unreadable picture leaves its cell dark
                     pass
             tmp = cache + ".tmp"
             try:
-                sheet.save(tmp, "JPEG", quality=68, subsampling=0)
+                sheet.save(tmp, "JPEG", quality=62, subsampling=0, optimize=True, progressive=True)
                 os.replace(tmp, cache)
             except Exception:
                 try:
@@ -793,10 +828,14 @@ def album_sheet(album, limit=80, landscape=False):
                 os.utime(cache, None)
             except OSError:
                 pass
-        raw = open(cache, "rb").read()
-    return {"album": album, "cols": cols, "w": w, "h": h,
-            "items": [{"id": i[0], "title": i[1]} for i in items],
-            "img": base64.b64encode(raw).decode()}
+        if include_img:
+            with open(cache, "rb") as f:
+                raw = f.read()
+    res = {"album": album, "cols": cols, "w": w, "h": h, "key": key,
+           "items": [{"id": i[0], "title": i[1]} for i in items]}
+    if include_img and raw is not None:
+        res["img"] = base64.b64encode(raw).decode()
+    return res
 
 
 HIDDEN_LOCK = threading.RLock()
@@ -912,19 +951,19 @@ def local_api(cmd, raw=False, **params):
 
 
 def qr_png(text, scale=8):
-    """A QR code as PNG (the control page shows the live remote's pairing link with it)."""
+    """A QR code as 1-bit PNG (the control page shows the live remote's pairing link with it)."""
     import qrcodegen
     from PIL import Image
     q = qrcodegen.QrCode.encode_text(text, qrcodegen.QrCode.Ecc.MEDIUM)
     n = q.get_size()
-    im = Image.new("L", (n + 8, n + 8), 255)
+    im = Image.new("1", (n + 8, n + 8), 1)
     for y in range(n):
         for x in range(n):
             if q.get_module(x, y):
                 im.putpixel((x + 4, y + 4), 0)
     im = im.resize(((n + 8) * scale, (n + 8) * scale), Image.NEAREST)
     buf = io.BytesIO()
-    im.save(buf, "PNG")
+    im.save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
@@ -1245,7 +1284,7 @@ def panel_shot(w, quality, jpeg, c):
     im = im.resize((w, max(1, round(im.height * w / im.width))))
     buf = io.BytesIO()
     if jpeg:
-        im.save(buf, "JPEG", quality=max(10, min(95, quality)))
+        im.save(buf, "JPEG", quality=max(10, min(95, quality)), optimize=True, progressive=True)
     else:
         im.save(buf, "PNG")
     return buf.getvalue()
@@ -1302,37 +1341,181 @@ def ntp_synced(fresh=False):
     return synced
 
 
-def server_reachable(url):
+_SRV_REACH_CACHE = {"url": "", "at": 0.0, "val": False}
+_SRV_REACH_LOCK = threading.Lock()
+SERVER_REACH_TTL = 5.0
+
+
+def server_reachable(url, fresh=False):
     if not url:                                  # no server configured
         return False
+    now = time.monotonic()
+    with _SRV_REACH_LOCK:
+        if not fresh and _SRV_REACH_CACHE["url"] == url and _SRV_REACH_CACHE["at"] and now - _SRV_REACH_CACHE["at"] < SERVER_REACH_TTL:
+            return _SRV_REACH_CACHE["val"]
     try:
         p = urllib.parse.urlparse(url)
         with urllib.request.urlopen(f"{p.scheme}://{p.netloc}/healthz", timeout=3) as r:
-            return r.status == 200
+            ok = r.status == 200
     except Exception:  # noqa
+        ok = False
+    with _SRV_REACH_LOCK:
+        _SRV_REACH_CACHE.update(url=url, at=time.monotonic(), val=ok)
+    return ok
+
+
+def _compressible(ctype):
+    mt = (ctype or "").split(";", 1)[0].strip().lower()
+    return mt in ("application/json", "image/svg+xml", "application/manifest+json", "font/ttf") or mt.startswith("text/")
+
+
+def _accepts_gzip(headers):
+    ae = headers.get("Accept-Encoding", "") if headers else ""
+    if not ae:
         return False
+    for part in ae.split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        segs = [s.strip() for s in tok.split(";")]
+        if segs[0] == "gzip":
+            for p in segs[1:]:
+                if p.startswith("q="):
+                    try:
+                        if float(p[2:]) <= 0.0:
+                            return False
+                    except ValueError:
+                        pass
+            return True
+    return False
+
+
+def _fmt_etag(etag):
+    e = str(etag).strip()
+    if e.startswith(('"', 'W/"')):
+        return e
+    return f'"{e}"'
+
+
+def _strip_etag(tag):
+    t = tag.strip()
+    if t.startswith("W/"):
+        t = t[2:].strip()
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        t = t[1:-1]
+    return t
+
+
+def _etag_matches(if_none_match, etag):
+    if not if_none_match or not etag:
+        return False
+    target = _strip_etag(str(etag))
+    for part in if_none_match.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p == "*" or _strip_etag(p) == target:
+            return True
+    return False
+
+
+def _load_static(path, ctype):
+    st = os.stat(path)
+    ckey = (path, st.st_mtime_ns, st.st_size)
+    with _STATIC_LOCK:
+        hit = _STATIC_CACHE.get(ckey)
+        if hit is not None:
+            _STATIC_CACHE.move_to_end(ckey)
+            return hit
+    with open(path, "rb") as f:
+        raw = f.read()
+    etag = hashlib.sha1(raw).hexdigest()[:16]
+    gz = None
+    if _compressible(ctype) and len(raw) >= 512:
+        c = gzip.compress(raw, compresslevel=6)
+        if len(c) < len(raw):
+            gz = c
+    ent = {"raw": raw, "gz": gz, "etag": etag}
+    with _STATIC_LOCK:
+        _STATIC_CACHE[ckey] = ent
+        _STATIC_CACHE.move_to_end(ckey)
+        while len(_STATIC_CACHE) > STATIC_CACHE_MAX:
+            _STATIC_CACHE.popitem(last=False)
+    return ent
 
 
 # ------------------------------------------------------------------ HTTP
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "eo1-agent"
-    timeout = 30          # a half-open connection must not hold a handler thread forever
+    timeout = 15          # a half-open connection must not hold a handler thread forever
 
     def log_message(self, fmt, *a):  # quiet; journald keeps errors only
         pass
 
-    def reply(self, status, text, extra=None, ctype="application/json", body=None):
+    def _not_modified(self, etag, cache, ctype):
+        hdrs = getattr(self, "headers", None)
+        if not etag or not hdrs or not _etag_matches(hdrs.get("If-None-Match", ""), etag):
+            return False
+        self.send_response(304)
+        self.send_header("ETag", _fmt_etag(etag))
+        if cache:
+            self.send_header("Cache-Control", cache)
+        if _compressible(ctype):
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", "0")
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
+        else:
+            if getattr(self, "request_version", "HTTP/1.1") == "HTTP/1.0":
+                self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", f"timeout={self.timeout}")
+        self.end_headers()
+        return True
+
+    def _reply_static(self, path, ctype, cache):
+        ent = _load_static(path, ctype)
+        return self.reply(200, "", ctype=ctype, body=ent["raw"], cache=cache, etag=ent["etag"], gz_body=ent["gz"])
+
+    def reply(self, code, text, extra=None, ctype="application/json", body=None, cache="no-store", etag=None, gz_body=None):
+        if code == 200 and etag and self._not_modified(etag, cache, ctype):
+            return
         if body is None:
             o = dict(extra or {})
-            o["status"] = "OK" if status == 200 else "Error"
+            o["status"] = "OK" if code == 200 else "Error"
             o["statustext"] = text
             body = json.dumps(o).encode()
-        self.send_response(status)
+        raw_len = len(body)
+        use_gzip = False
+        hdrs = getattr(self, "headers", None)
+        comp = _compressible(ctype)
+        if code == 200 and comp and raw_len >= 512 and _accepts_gzip(hdrs):
+            gz = gz_body if gz_body is not None else gzip.compress(body, compresslevel=6)
+            if len(gz) < raw_len:
+                body = gz
+                use_gzip = True
+        if code >= 400:
+            self.close_connection = True
+        self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if cache:
+            self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", _fmt_etag(etag))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        if code == 200 and comp and (use_gzip or raw_len >= 512):
+            self.send_header("Vary", "Accept-Encoding")
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
+        else:
+            if getattr(self, "request_version", "HTTP/1.1") == "HTTP/1.0":
+                self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", f"timeout={self.timeout}")
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def do_OPTIONS(self):
         self.reply(204, "", body=b"")
@@ -1341,10 +1524,13 @@ class H(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            self.close_connection = True
             return self.reply(400, "Invalid Content-Length")
         u = urllib.parse.urlparse(self.path)
         m = re.fullmatch(r"/pair/(\d{4})", u.path)
         if m:                                     # a computer sends its public key with the one-time code
+            if n > 8192:
+                self.close_connection = True
             body = self.rfile.read(n).decode(errors="replace") if 0 < n <= 8192 else ""
             if not pairing.check(m.group(1), use=True):
                 return self.reply(403, "That code is not valid (any more): start again on the control page")
@@ -1370,6 +1556,8 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, "Saved: " + e["title"], {"upload": e})
             except Exception as ex:  # noqa - not a picture, storage missing
                 return self.reply(400, "Could not save the picture: %s" % ex)
+        if n >= 65536:
+            self.close_connection = True
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"), keep_blank_values=True) if 0 < n < 65536 else {}
         self.handle_cmd({k: v[0] for k, v in form.items()})
 
@@ -1402,34 +1590,43 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, "ok", {"commands": pairing.commands(m.group(1), wifi_status(fresh=True).get("ip") or "")})
         if not cmd and (u.path == "/pc" or (u.path == "/" and self.server.server_port == 80)):   # plain eo1.local too
             try:
-                return self.reply(200, "", ctype="text/html; charset=utf-8", body=open(PC_PAGE, "rb").read())
+                return self._reply_static(PC_PAGE, "text/html; charset=utf-8", "no-cache")
             except OSError:
                 pass
         if u.path in PAGE_FILES:
             path, ctype = PAGE_FILES[u.path]
             try:
-                return self.reply(200, "", ctype=ctype, body=open(path, "rb").read())
+                return self._reply_static(path, ctype, "public, max-age=604800, immutable")
             except OSError:
                 return self.reply(404, "Not found")
-        if u.path.startswith("/fonts/"):         # the title fonts, so the control page shows each in its own face
-            name = os.path.basename(u.path)
-            if name in ("Inter-Medium.ttf", "Jost-Medium.ttf", "Fraunces-Soft.ttf"):
+        if u.path.startswith("/fonts/preview/"):  # tiny subsetted fonts for control.html's 3 font-picker buttons
+            name = u.path[len("/fonts/preview/"):]
+            if name in PREVIEW_FONTS:
+                p = os.path.join(FONT_DIR, name)
+                if not os.path.isfile(p):
+                    p = os.path.join(FONT_DIR, name[len("preview-"):])
                 try:
-                    body = open("/usr/share/fonts/truetype/eo1bian/" + name, "rb").read()
-                    return self.reply(200, "", ctype="font/ttf", body=body)
+                    return self._reply_static(p, "font/ttf", "public, max-age=604800, immutable")
+                except OSError:
+                    pass
+            return self.reply(404, "No such font")
+        if u.path.startswith("/fonts/"):         # the title fonts, so the control page shows each in its own face
+            name = u.path[len("/fonts/"):]
+            if name in FULL_FONTS:
+                try:
+                    return self._reply_static(os.path.join(FONT_DIR, name), "font/ttf", "public, max-age=604800, immutable")
                 except OSError:
                     pass
             return self.reply(404, "No such font")
         if not cmd and u.path == "/setup":         # the setup Wi-Fi's page (commands need the token)
             try:
-                return self.reply(200, "", ctype="text/html; charset=utf-8", body=open(SETUP_PAGE, "rb").read())
+                return self._reply_static(SETUP_PAGE, "text/html; charset=utf-8", "no-cache")
             except OSError:
                 pass
         if not cmd and u.path in ("/", "/control"):   # the frame's own control page (commands need the token)
             try:
-                body = open(CONTROL_PAGE, "rb").read()
                 dismiss_qr()
-                return self.reply(200, "", ctype="text/html; charset=utf-8", body=body)
+                return self._reply_static(CONTROL_PAGE, "text/html; charset=utf-8", "no-cache")
             except OSError:
                 pass
         if not cmd:
@@ -1479,9 +1676,25 @@ class H(BaseHTTPRequestHandler):
                 auto_save()
             done = set_brightness(int(q.get("value", "128")))
             return self.reply(200, f"Brightness {q.get('value')} ({', '.join(done) or 'no backlight'})")
-        if cmd in ("next", "prev") and (c.get("source") == "github" or not server_reachable(c["server"])):
-            player_local_cmd(cmd)                 # the frame's own slideshow: no server involved
-            return self.reply(200, cmd.capitalize())
+        if cmd in ("next", "prev"):
+            srv = (c.get("server") or "").strip()
+            if c.get("source") == "github" or not srv:
+                player_local_cmd(cmd)             # the frame's own slideshow: no server involved
+                return self.reply(200, cmd.capitalize())
+            # With a server the server owns the playlist: POST directly (skipping /healthz pre-flight),
+            # falling back to the local slideshow if the server is unreachable.
+            try:
+                base = srv.split("/frame")[0]
+                req = urllib.request.Request(f"{base}/api/now/{cmd}", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=4) as r:
+                    r.read()
+                pid = native_player()
+                if pid:
+                    os.kill(pid, signal.SIGUSR1)
+                return self.reply(200, cmd.capitalize())
+            except Exception:  # noqa: BLE001
+                player_local_cmd(cmd)
+                return self.reply(200, cmd.capitalize())
         if cmd == "status":
             ps = player_status() or {}
             settings = load_settings()
@@ -1491,7 +1704,13 @@ class H(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 n_gal = 0
             ntp = ntp_synced()
-            return self.reply(200, "status", {
+            ups = uploads_index()
+            hid = hidden_list()
+            albs = albums_info()
+            rev = hashlib.sha1(json.dumps([ups, hid, albs], sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
+            unchanged = bool(q.get("sinceRev") and q.get("sinceRev") == rev)
+            payload = {
+                "rev": rev,
                 "showing": ps, "screenOn": screen_is_on(), "brightness": current_brightness(),
                 "wanted": STATE["brightness"], "nightCap": night_cap(), "auto": AUTO["on"],
                 "autoCurve": AUTO["curve"], "lux": AUTO["lux"],
@@ -1501,8 +1720,7 @@ class H(BaseHTTPRequestHandler):
                 "githubRepo": c.get("github_repo", ""), "galleryItems": n_gal,
                 "immich": {"url": c.get("immich_url", ""), "albums": len([a for a in c.get("immich_albums", "").split(",") if a]),
                            "albumIds": [a for a in c.get("immich_albums", "").split(",") if a],
-                           "key": os.path.exists(IMMICH_KEY)}, "uploads": uploads_index(),
-                "hidden": hidden_list(),
+                           "key": os.path.exists(IMMICH_KEY)},
                 "titles": bool(settings.get("titles")),
                 "titleFont": settings.get("font", "sans"),
                 "titleStyle": settings.get("titleStyle", "caption"),
@@ -1520,7 +1738,6 @@ class H(BaseHTTPRequestHandler):
                 },
                 "shuffle": settings.get("shuffle"),
                 "remote": ts_status(),
-                **albums_info(),
                 "liveRemote": {k: v for k, v in ntfyremote.info().items() if k != "link"},
                 "wifi": wifi_status(), "time": int(time.time() * 1000), "ntp": ntp, "version": VERSION,
                 "uptime": round(float(open("/proc/uptime").read().split()[0])), "temp": cpu_temp(),
@@ -1533,7 +1750,15 @@ class H(BaseHTTPRequestHandler):
                     and conf().get("hide_install", "").lower() not in ("1", "true", "yes", "on")
                 ),
                 "install": read_install(),
-                "hostname": socket.gethostname()})
+                "hostname": socket.gethostname(),
+            }
+            if unchanged:
+                payload["unchanged"] = True
+            else:
+                payload["uploads"] = ups
+                payload["hidden"] = hid
+                payload.update(albs)
+            return self.reply(200, "status", payload)
         if cmd == "rotate":                      # live frame orientation: 0, 90, 180, or 270
             try:
                 rot = int(q.get("value", "90")) % 360
@@ -1551,11 +1776,23 @@ class H(BaseHTTPRequestHandler):
             uid = q.get("id", "")
             if not uid.isdigit():
                 return self.reply(400, "id")
-            im = Image.open(os.path.join(UPLOADS, uid + ".jpg"))
-            im.thumbnail((240, 427))
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=75)
-            return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue())
+            tpath = os.path.join(UPLOADS, uid + ".jpg")
+            try:
+                st = os.stat(tpath)
+            except OSError:
+                return self.reply(404, "no such picture")
+            etag = hashlib.sha1(f"thumb:{uid}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:16]
+            cache = "private, max-age=31536000, immutable"
+            if self._not_modified(etag, cache, "image/jpeg"):
+                return
+            with Image.open(tpath) as im:
+                im.draft("RGB", (480, 854))
+                im.thumbnail((240, 427))
+                if im.mode != "RGB":
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=75, optimize=True, progressive=True)
+            return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue(), cache=cache, etag=etag)
         if cmd == "updateUpload":                # edit title, artist, album, or per-image fit on an uploaded photo
             uid = q.get("id", "")
             if not uid.isdigit():
@@ -1755,7 +1992,23 @@ class H(BaseHTTPRequestHandler):
             if q.get("album") is None:
                 return self.reply(400, "album: an album name")
             land = q.get("landscape") in ("1", "true", "yes", "on")
-            return self.reply(200, "Sheet", album_sheet(q["album"], landscape=land))
+            meta_only = q.get("meta") in ("1", "true", "yes", "on")
+            return self.reply(200, "Sheet", album_sheet(q["album"], landscape=land, include_img=not meta_only))
+        if cmd == "albumSheetImg":
+            # raw JPEG for a generated contact sheet (avoids base64 bloat on control.html)
+            key = q.get("key", "")
+            if not re.fullmatch(r"[0-9a-f]{16}", key):
+                return self.reply(400, "invalid key")
+            path = os.path.join(SHEET_DIR, "eo1-sheet-%s.jpg" % key)
+            if not os.path.isfile(path):
+                return self.reply(404, "sheet not found")
+            etag = "sheet-" + key
+            cache = "private, max-age=86400, immutable"
+            if self._not_modified(etag, cache, "image/jpeg"):
+                return
+            with open(path, "rb") as f:
+                body = f.read()
+            return self.reply(200, "", ctype="image/jpeg", body=body, cache=cache, etag=etag)
         if cmd == "albums":
             # which albums the frame plays: value = a JSON list of album keys ("Your pictures" = the phone's), or "all"
             v = q.get("value", "all")
@@ -1803,15 +2056,6 @@ class H(BaseHTTPRequestHandler):
                 sh(["date", "-s", "@%d" % int(t)])
                 return self.reply(200, "Clock set from the phone")
             return self.reply(200, "Clock already right" if ntp else "Clock within a minute")
-        if cmd in ("next", "prev"):
-            # with a server the server owns the playlist and moves it, then the player polls at once
-            base = c["server"].split("/frame")[0]
-            req = urllib.request.Request(f"{base}/api/now/{cmd}", data=b"", method="POST")
-            urllib.request.urlopen(req, timeout=8).read()
-            pid = native_player()
-            if pid:
-                os.kill(pid, signal.SIGUSR1)
-            return self.reply(200, cmd.capitalize())
         if cmd == "screenOffMode":
             mode = "dim" if q.get("value", "sleep").lower() == "dim" else "sleep"
             with open(OFF_MODE, "w") as f:
@@ -1940,7 +2184,11 @@ class H(BaseHTTPRequestHandler):
             if not info.get("paired"):
                 return self.reply(404, "Not paired", {"liveRemote": info})
             if q.get("qr"):
-                return self.reply(200, "", ctype="image/png", body=qr_png(info["link"]))
+                etag = hashlib.sha1(b"qr:" + info["link"].encode()).hexdigest()[:16]
+                cache = "private, max-age=86400"
+                if self._not_modified(etag, cache, "image/png"):
+                    return
+                return self.reply(200, "", ctype="image/png", body=qr_png(info["link"]), cache=cache, etag=etag)
             return self.reply(200, "Live remote ready", {"liveRemote": info})
         if cmd == "remoteAccess":
             # live control from anywhere through Tailscale: value=on (sign-in link), off, forget (sign out)
@@ -2088,7 +2336,7 @@ class H(BaseHTTPRequestHandler):
             w = max(32, min(1920, int(q.get("w", "270"))))
             im = im.resize((w, max(1, round(im.height * w / im.width))))
             buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=max(10, min(95, int(q.get("q", "60")))))
+            im.save(buf, "JPEG", quality=max(10, min(95, int(q.get("q", "60")))), optimize=True, progressive=True)
             return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue())
         if cmd in ("getScreenshot", "screenshot"):
             png = screenshot_png()
@@ -2098,7 +2346,7 @@ class H(BaseHTTPRequestHandler):
                 w = max(32, min(1920, int(q.get("w", "270"))))
                 im = im.resize((w, max(1, round(im.height * w / im.width))))
                 buf = io.BytesIO()
-                im.save(buf, "JPEG", quality=max(10, min(95, int(q.get("q", "60")))))
+                im.save(buf, "JPEG", quality=max(10, min(95, int(q.get("q", "60")))), optimize=True, progressive=True)
                 return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue())
             return self.reply(200, "", ctype="image/png", body=png)
         if cmd == "wifiStatus":
@@ -2163,7 +2411,7 @@ class H(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", key):
                 return self.reply(400, "The API key from Immich (Account settings > API keys)")
             try:
-                albums = immich_albums(url, key)
+                albums = immich_albums(url, key, fresh=(cmd == "immichAlbums"))
             except urllib.error.HTTPError as e:
                 return self.reply(400, "Immich said %d: %s" % (e.code, "wrong API key, or it may not read albums"
                                                                if e.code in (401, 403) else e.reason))
@@ -2300,6 +2548,17 @@ def _splash_source(c):
     return path, lambda: open(path, "rb").read()
 
 
+def _splash_should_fetch(last_write, now_wanted, now=None):
+    """Gate before _splash_source(): skip server/disk probes when screen is off or interval has not elapsed."""
+    if now_wanted:
+        return True
+    if not screen_is_on():
+        return False
+    if last_write and (time.monotonic() if now is None else now) - last_write < SPLASH_MIN_INTERVAL:
+        return False
+    return True
+
+
 def splash_thread():
     """Keep state/splash.fb.gz and state/last.jpg on the boot partition = the picture currently on the frame,
     so the next boot shows it ~2 s after power-on."""
@@ -2315,12 +2574,14 @@ def splash_thread():
             c = conf()
             if not os.path.isdir(STICK + "/state"):
                 continue
+            if not _splash_should_fetch(last_write, now_wanted):
+                continue
             url, loader = _splash_source(c)
             if not url:
                 continue
             rot = effective_rotate(c)
             splash_key = (url, rot)
-            if splash_key == last_url or (not now_wanted and last_write and time.monotonic() - last_write < SPLASH_MIN_INTERVAL):
+            if splash_key == last_url:
                 continue
             data = loader()
             # no splash.bmp any more: the EO1 U-Boot never shows it (2 MB on a 20 MB boot partition)
@@ -2413,9 +2674,16 @@ def ensure_screen_at_start():
     Retries for a while because the server may not be reachable yet (Wi-Fi comes up after the agent)."""
     if os.path.exists(MANUAL_OFF):
         return                                   # switched off by hand: an agent restart must not light it
+    c = conf()
+    if not (c.get("server") or "").strip():
+        screen(True)
+        return
     for _ in range(30):
         c = conf()
-        if server_reachable(c["server"]):
+        if not (c.get("server") or "").strip():
+            screen(True)
+            return
+        if server_reachable(c["server"], fresh=True):
             screen(not server_asleep(c))     # quiet hours: dark again (the initramfs lit the panel with the splash)
             return
         time.sleep(2)
@@ -2426,14 +2694,19 @@ def clock_thread():
     """No RTC driver: after a power cut the clock is wrong until NTP syncs, and NTP needs DNS and the internet.
     The night brightness cap and the logs need the time, so take it from the server's HTTP Date header
     whenever NTP has not synced (checked after 60 s, then every 10 min until it has)."""
+    if not (conf().get("server") or "").strip():
+        return
     time.sleep(60)
     while True:
         try:
+            srv = (conf().get("server") or "").strip()
+            if not srv:
+                return
             synced = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
                                     capture_output=True, text=True, timeout=5).stdout.strip() == "yes"
             if synced:
                 return
-            base = conf()["server"].split("/frame")[0]
+            base = srv.split("/frame")[0]
             with urllib.request.urlopen(base + "/healthz", timeout=5) as r:
                 hdr = r.headers.get("Date")
             if hdr:

@@ -16,9 +16,9 @@
     --accent: #f0a24a; --accent-ink: #1b1209; --danger: #e5675a; --ok: #7bc67e;
   }
   * { box-sizing: border-box; }
-  @font-face { font-family: "EO Inter"; src: url(/fonts/Inter-Medium.ttf); font-display: swap; }
-  @font-face { font-family: "EO Jost"; src: url(/fonts/Jost-Medium.ttf); font-display: swap; }
-  @font-face { font-family: "EO Fraunces"; src: url(/fonts/Fraunces-Soft.ttf); font-display: swap; }
+  @font-face { font-family: "EO Inter"; src: url(/fonts/preview/preview-Inter-Medium.ttf); font-display: swap; }
+  @font-face { font-family: "EO Jost"; src: url(/fonts/preview/preview-Jost-Medium.ttf); font-display: swap; }
+  @font-face { font-family: "EO Fraunces"; src: url(/fonts/preview/preview-Fraunces-Soft.ttf); font-display: swap; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
          padding: max(12px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom)); }
   main { max-width: 520px; margin: 0 auto; display: grid; gap: 14px; }
@@ -98,7 +98,7 @@
   .status dd { margin: 0; }
   .sheet { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
   .sheet button { position: relative; aspect-ratio: 9/16; min-height: 0; padding: 0; border-radius: 8px;
-                  background-repeat: no-repeat; background-origin: padding-box; background-clip: padding-box;
+                  background-image: var(--sheet); background-repeat: no-repeat; background-origin: padding-box; background-clip: padding-box;
                   background-color: #14110f; border: 2px solid transparent; overflow: hidden; }
   .sheet button.on, .sheet button.pick { border-color: var(--accent); background-color: #14110f; }
   .sheet button.pick::after { content: ""; position: absolute; inset: 0; margin: auto; width: 26px; height: 26px;
@@ -131,8 +131,9 @@
   .thumb.sel img { outline: 3px solid var(--accent); outline-offset: -3px; }
   .thumb .sel-dot { position: absolute; top: 6px; left: 6px; width: 24px; height: 24px; border-radius: 999px;
                     border: 2px solid rgba(255,255,255,.85); background: rgba(0,0,0,.55); color: var(--accent-ink);
-                    display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700;
+                    display: none; align-items: center; justify-content: center; font-size: 14px; font-weight: 700;
                     pointer-events: none; }
+  #uploads.selecting .thumb .sel-dot { display: flex; }
   .thumb.sel .sel-dot { background: var(--accent); border-color: var(--accent); }
   .bulkbar { background: #261f1a; border: 1px solid var(--line); border-radius: 12px; padding: 10px;
              display: grid; gap: 8px; }
@@ -404,7 +405,7 @@
         <div id="liveon" style="display:none;gap:10px">
           <a class="file" id="liveopen" style="display:block;text-decoration:none">Open the remote on this phone</a>
           <div class="muted">Another phone: scan this. Keep it to yourself: the code is the key to this EO1's remote.</div>
-          <img id="liveqr" alt="" style="width:180px;height:180px;margin:0 auto;display:block;background:#fff;border-radius:8px;image-rendering:pixelated">
+          <img id="liveqr" loading="lazy" alt="" style="width:180px;height:180px;margin:0 auto;display:block;background:#fff;border-radius:8px;image-rendering:pixelated">
           <div class="switch"><button onclick="liveRemote('pair')">New key</button><button onclick="liveRemote('off')">Turn off</button></div>
           <div class="muted">A new key disconnects the phones that have the old one.</div>
         </div>
@@ -524,7 +525,7 @@ localStorage.setItem('eo1token', T);
 const $ = id => document.getElementById(id);
 let st = {};
 const TABS = ['play', 'photos', 'display', 'system'];
-let activeTab = 'play';
+let activeTab = 'play', keysLoaded = false;
 try { const saved = localStorage.getItem('eo1tab'); if (TABS.includes(saved)) activeTab = saved; } catch (e) {}
 function setTab(tab) {
   if (!TABS.includes(tab)) tab = 'play';
@@ -535,11 +536,13 @@ function setTab(tab) {
     $('tab-' + t).setAttribute('aria-selected', t === tab ? 'true' : 'false');
     $('pane-' + t).classList.toggle('active', t === tab);
   }
+  if (tab === 'system' && !keysLoaded) loadKeys();
 }
 const foldsAutoOpened = new Set();
 function autoOpenFold(id, active) {
   if (active && !foldsAutoOpened.has(id)) { foldsAutoOpened.add(id); $(id).open = true; }
 }
+$('sshfold').addEventListener('toggle', () => { if ($('sshfold').open && !keysLoaded) loadKeys(); });
 setTab(activeTab);
 
 function toast(msg, ms = 2200) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms); }
@@ -558,19 +561,32 @@ async function call(c, params = {}, method = 'GET') {
   if (!r.ok) throw new Error(j.statustext || r.status);
   return j;
 }
-async function cmd(c, p) { try { const j = await call(c, p); toast(j.statustext); setTimeout(() => refresh(true), 900); } catch (e) { toast(e.message); } }
+const VISUAL_CMDS = new Set(['next', 'prev', 'screenOn', 'screenOff', 'rotate', 'titles', 'show', 'hide', 'albums', 'itemFit']);
+async function cmd(c, p) { try { const j = await call(c, p); toast(j.statustext); setTimeout(() => refresh(VISUAL_CMDS.has(c)), 900); } catch (e) { toast(e.message); } }
 function toggleScreen() { cmd(st.screenOn ? 'screenOff' : 'screenOn'); }
 function setBr(v) { cmd('setBrightness', {value: v}); }
 let liveShown = null;
 let albumsOn = [];
 let win2Open = false;
 let lastAlbumsKey = '', lastBrowseKey = '', lastUploadsKey = '', lastHiddenKey = '', lastTilesKey = '', lastStatusKey = '';
-let lastShotKey = '', lastShotAt = 0;
+let lastShotKey = '', lastShotAt = 0, lastStatusRev = '';
+async function fetchStatus(forceFull) {
+  const p = (!forceFull && lastStatusRev && st.uploads !== undefined) ? {sinceRev: lastStatusRev} : {};
+  const j = await call('status', p);
+  if (j.unchanged) {
+    j.uploads = st.uploads || [];
+    j.albums = st.albums || [];
+    j.albumsOn = st.albumsOn || [];
+    j.hidden = st.hidden || [];
+  }
+  if (j.rev) lastStatusRev = j.rev;
+  return j;
+}
 async function setAlbums(list) {
   try { const j = await call('albums', {value: list.length ? JSON.stringify(list) : 'all'}); toast(j.statustext); setTimeout(() => refresh(true), 900); }
   catch (e) { toast(e.message); }
   if (list.length === 1 && $('browsealbum').value !== list[0]) {  // the picture browser follows the album you chose
-    $('browsealbum').value = list[0]; $('sheet').innerHTML = ''; $('sheetmsg').textContent = '';
+    $('browsealbum').value = list[0]; $('sheet').innerHTML = ''; $('sheet').style.removeProperty('--sheet'); $('sheetmsg').textContent = '';
     if (browseOpen) browse();
   }
 }
@@ -581,25 +597,33 @@ function browseToggle() {
   browseOpen = !browseOpen; browseAuto = true;                    // opened by hand: no second automatic opening
   try { localStorage.setItem('eo1browse', browseOpen ? '1' : '0'); } catch (e) {}
   if (browseOpen) browse();
-  else { $('sheet').innerHTML = ''; $('sheetmsg').textContent = ''; $('browsebtn').textContent = 'Show pictures'; sheetFor = ''; sheetLand = null; }
+  else { $('sheet').innerHTML = ''; $('sheet').style.removeProperty('--sheet'); $('sheetmsg').textContent = ''; $('browsebtn').textContent = 'Show pictures'; sheetFor = ''; sheetLand = null; }
 }
 async function browse() {
   const album = $('browsealbum').value;
   if (!album) return;
   const land = document.body.classList.contains('landscape');
   $('browsebtn').textContent = 'Hide pictures';
-  $('sheetmsg').textContent = 'Loading the pictures...'; $('sheet').innerHTML = '';
+  $('sheetmsg').textContent = 'Loading the pictures...'; $('sheet').innerHTML = ''; $('sheet').style.removeProperty('--sheet');
   try {
-    const sh = await call('albumSheet', {album, landscape: land ? '1' : '0'});
+    const sh = await call('albumSheet', {album, landscape: land ? '1' : '0', meta: '1'});
     if ($('browsealbum').value !== album || !browseOpen) return;   // changed meanwhile
-    if (!isB64(sh.img)) { $('sheetmsg').textContent = 'Invalid preview image'; return; }
+    let url = '';
+    if (sh.key && /^[0-9a-f]{16}$/.test(sh.key)) {
+      url = '/?' + new URLSearchParams({cmd: 'albumSheetImg', key: sh.key, token: T});
+    } else if (isB64(sh.img)) {
+      url = 'data:image/jpeg;base64,' + sh.img;
+    } else {
+      $('sheetmsg').textContent = 'Invalid preview image'; return;
+    }
     const cols = sh.cols || 4, w = sh.w || 128, h = sh.h || 224;
-    const url = 'data:image/jpeg;base64,' + sh.img, rows = Math.ceil(sh.items.length / cols);
+    const rows = Math.ceil(sh.items.length / cols);
+    $('sheet').style.setProperty('--sheet', `url("${url}")`);
     $('sheet').style.gridTemplateColumns = 'repeat(' + cols + ', 1fr)';
     $('sheet').innerHTML = sh.items.map((it, n) => {
       const x = (n % cols) * 100 / Math.max(1, cols - 1), y = rows > 1 ? Math.floor(n / cols) * 100 / (rows - 1) : 0;
       return `<button data-id="${esc(it.id)}" title="${esc(it.title)}" aria-label="${esc(it.title || 'picture')}"
-        style="aspect-ratio:${w}/${h};background-image:url(${url});background-size:${cols * 100}% ${rows * 100}%;background-position:${x}% ${y}%"
+        style="aspect-ratio:${w}/${h};background-size:${cols * 100}% ${rows * 100}%;background-position:${x}% ${y}%"
         onclick="pick(this)"></button>`;
     }).join('');
     sheetFor = album;
@@ -615,7 +639,7 @@ async function pick(b) {
   catch (e) { b.classList.remove('pick'); $('sheetmsg').textContent = e.message; return; }
   for (let i = 0; i < 10; i++) {                                  // the cross-fade takes a few seconds
     await new Promise(r => setTimeout(r, 1000));
-    try { st = await call('status'); render(); } catch (e) {}
+    try { st = await fetchStatus(); render(); } catch (e) {}
     if ((st.showing || {}).id === b.dataset.id) break;
   }
   b.classList.remove('pick');
@@ -798,13 +822,14 @@ function pairShare() {
     '\nor run: ' + pairInfo.commands.windows + '  (Windows)  /  ' + pairInfo.commands.mac + '  (Mac, Linux)'}).catch(() => {});
 }
 async function loadKeys() {
+  keysLoaded = true;
   try {
     const j = await call('sshKeys');
     const ks = j.keys || [];
     $('sshstate').textContent = ks.length ? ks.length + ' connected' : 'off';
     $('pairkeys').innerHTML = ks.length ? 'Connected: ' + ks.map((k, i) => `${esc(k.name)} <button style="min-height:32px;padding:4px 10px;font-weight:500" onclick="pairRemove(${i})">Remove</button>`).join(' · ')
       + (j.sshOn ? '' : ' (SSH is off)') : 'No computer connected; SSH is off.';
-  } catch (e) {}
+  } catch (e) { keysLoaded = false; }
 }
 async function pairRemove(i) { if (!confirm('Remove this computer?')) return; await cmd('sshRemove', {index: i}); setTimeout(loadKeys, 800); }
 async function installEmmc() {
@@ -826,6 +851,13 @@ async function checkUpdate(quiet) {
     catch (e) { toast(e.message); b.disabled = $('updtopbtn').disabled = false; }
     return;
   }
+  if (quiet) {
+    try {
+      const last = Number(sessionStorage.getItem('eo1updchk') || 0);
+      if (last && Date.now() - last < 600000) return;
+    } catch (e) {}
+  }
+  try { sessionStorage.setItem('eo1updchk', String(Date.now())); } catch (e) {}
   b.disabled = true;
   try {
     const j = await call('update', {value: 'check'});
@@ -890,7 +922,8 @@ async function prepareUploadImage(file) {
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, tw, th);
     ctx.drawImage(bmp, 0, 0, tw, th);
     if (bmp.close) bmp.close();
-    const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
+    const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.88));
+    if (file.type === 'image/jpeg' && s === 1 && blob && blob.size >= file.size) return file;
     return blob && blob.size ? blob : file;
   } catch (e) {
     return file;
@@ -1043,20 +1076,38 @@ function visibleUploads() {
   return upFilter === '__all__' ? ups : ups.filter(u => upAlbumName(u) === upFilter);
 }
 function setUpFilter(v) { upFilter = v || '__all__'; render(); }
+function onThumbClick(id) {
+  if (upSelecting) togglePickUpload(id); else openUploadModal(id);
+}
+function syncUploadSelection() {
+  const ups = st.uploads || [];
+  $('upbulk').style.display = ups.length && upSelecting ? 'grid' : 'none';
+  $('upselbtn').textContent = upSelecting ? 'Done' : 'Select';
+  $('upselbtn').classList.toggle('on', upSelecting);
+  $('upselcount').textContent = upSelected.size + ' selected';
+  const grid = $('uploads');
+  grid.classList.toggle('selecting', upSelecting);
+  for (const el of grid.children) {
+    const on = upSelecting && upSelected.has(el.dataset.id);
+    el.classList.toggle('sel', on);
+    const dot = el.querySelector('.sel-dot');
+    if (dot) dot.textContent = on ? '✓' : '';
+  }
+}
 function toggleUpSelect() {
   upSelecting = !upSelecting;
   if (!upSelecting) upSelected.clear();
-  render();
+  syncUploadSelection();
 }
 function togglePickUpload(id) {
   if (upSelected.has(id)) upSelected.delete(id); else upSelected.add(id);
-  render();
+  syncUploadSelection();
 }
 function selectAllVisible() {
   for (const u of visibleUploads()) upSelected.add(u.id);
-  render();
+  syncUploadSelection();
 }
-function clearUpSelect() { upSelected.clear(); render(); }
+function clearUpSelect() { upSelected.clear(); syncUploadSelection(); }
 async function bulkMove() {
   if (!upSelected.size) { toast('Tap pictures to select them first'); return; }
   const picked = readAlbumPick('upbulkalb');
@@ -1156,7 +1207,7 @@ function render() {
   syncAlbumSelects(albNames);
   const uploadsKey = JSON.stringify([
     shownUps.map(u => [u.id, u.title, u.album, u.artist, u.fit]),
-    [...hiddenIds], upSelecting, [...upSelected].sort(),
+    [...hiddenIds],
   ]);
   if (uploadsKey !== lastUploadsKey) {
     lastUploadsKey = uploadsKey;
@@ -1164,16 +1215,15 @@ function render() {
     $('uploads').innerHTML = shownUps.slice().reverse().map(u => {
       const idQ = encodeURIComponent(u.id), idJs = esc(JSON.stringify(u.id));
       const isHid = hiddenIds.has('local-up-' + u.id);
-      const isSel = upSelecting && upSelected.has(u.id);
       const cap = esc(u.title || '');
-      const clickFn = upSelecting ? `togglePickUpload(${idJs})` : `openUploadModal(${idJs})`;
-      return `<div class="thumb${isHid ? ' is-hidden' : ''}${isSel ? ' sel' : ''}" onclick='${clickFn}' title="${cap}">`
+      return `<div class="thumb${isHid ? ' is-hidden' : ''}" data-id="${esc(u.id)}" onclick='onThumbClick(${idJs})' title="${cap}">`
         + `<img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt="">`
-        + (upSelecting ? `<span class="sel-dot">${isSel ? '✓' : ''}</span>` : '')
+        + `<span class="sel-dot"></span>`
         + (isHid ? '<span class="hidden-tag">hidden</span>' : `<span class="up-cap">${cap}</span>`)
         + `</div>`;
     }).join('');
   }
+  syncUploadSelection();
   $('titles-on').classList.toggle('on', !!st.titles); $('titles-off').classList.toggle('on', !st.titles);
   $('titleopts').style.display = st.titles ? 'grid' : 'none';
   for (const s2 of ['caption', 'placard']) $('style-' + s2).classList.toggle('on', (st.titleStyle || 'caption') === s2);
@@ -1249,42 +1299,53 @@ function render() {
     $('status').innerHTML = statusRows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
   }
 }
-async function refresh(forceShot) {
+async function refresh(forceShot, forceFull) {
   try {
-    st = (await call('status'));
+    st = await fetchStatus(forceFull);
     render();
     const s = st.showing || {};
     const shotKey = JSON.stringify([s.id, st.screenOn, s.showing, st.rotate]);
     const now = Date.now();
-    if (forceShot || shotKey !== lastShotKey || (s.type === 'video' && now - lastShotAt > 60000)) {
+    const shotChanged = shotKey !== lastShotKey;
+    if (forceShot || shotChanged || (s.type === 'video' && now - lastShotAt > 60000)) {
       lastShotKey = shotKey;
       lastShotAt = now;
       const w = (st.rotate === 0 || st.rotate === 180) ? 380 : 270;
       $('shot').src = '/?' + new URLSearchParams({cmd: 'screenshot', w, q: 70, token: T, t: now});
+      if ((forceShot || shotChanged) && $('big').classList.contains('open') && !document.hidden) loadBig();
     }
   } catch (e) {
     $('title').textContent = /token/i.test(e.message) ? 'This link has no access code. Hold the button on the EO1 for 4 seconds and scan the QR code it shows.' : 'Cannot reach EO1';
   }
 }
-// full screen: what the frame shows right now, in a size for the phone's screen, refreshed while open
+// full screen: what the frame shows right now, in a size for the phone's screen, refreshed when video or picture changes
 let bigTimer = null;
 function bigUrl() {
   const maxW = (st.rotate === 0 || st.rotate === 180) ? 1920 : 1080;
   const w = Math.min(maxW, Math.round(Math.min(screen.width, innerWidth) * (devicePixelRatio || 1)));
   return '/?' + new URLSearchParams({cmd: 'screenshot', w, q: 85, token: T, t: Date.now()});
 }
+function loadBig() {
+  if (!$('big').classList.contains('open') || document.hidden) return;
+  const i = new Image();
+  i.onload = () => { if ($('big').classList.contains('open')) $('bigimg').src = i.src; };
+  i.src = bigUrl();
+}
 function openBig() {
   clearInterval(bigTimer);
-  $('bigimg').src = bigUrl();
   $('big').classList.add('open');
-  bigTimer = setInterval(() => { const i = new Image(); i.onload = () => { $('bigimg').src = i.src; }; i.src = bigUrl(); }, 4000);
+  $('bigimg').src = bigUrl();
+  bigTimer = setInterval(() => {
+    if (document.hidden || !$('big').classList.contains('open')) return;
+    if ((st.showing || {}).type === 'video') loadBig();
+  }, 4000);
 }
 function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); bigTimer = null; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeBig(); closeUploadModal(); } });
 function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
 // the phone knows the time even without internet: the frame takes it if it has none
 call('setTime', {value: Date.now(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone || ''}).catch(() => {});
-refresh(); tick(); loadKeys();
+refresh(false, true); tick();
 setTimeout(() => checkUpdate(true), 3000);   // a new version shows at the top, in green
 setInterval(tick, 10000);
 setInterval(() => { if (!document.hidden) refresh(); }, 6000);
