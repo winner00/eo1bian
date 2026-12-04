@@ -17,6 +17,8 @@ on the panel (270 for the EO1 hanging with the cable at the bottom). Starts with
 partition, so a picture is up before the network is. SIGUSR1 = poll now (the agent's "poll"/"next" nudge).
 Writes /run/eo1-player.json with what it shows (for the agent).
 """
+import gzip
+import http.client
 import io
 import json
 import os
@@ -24,6 +26,8 @@ import signal
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from PIL import Image, ImageOps
@@ -60,6 +64,19 @@ def uptime():
         return float(open("/proc/uptime").read().split()[0])
     except (OSError, ValueError):
         return 0.0
+
+
+def screen_off():
+    """The screen is off (the agent's screenOff: backlight off, or dimmed to the lowest level in dim mode)."""
+    if os.path.exists("/run/eo1-dimmed"):
+        return True
+    try:
+        for b in os.listdir("/sys/class/backlight"):
+            with open(os.path.join("/sys/class/backlight", b, "bl_power")) as f:
+                return f.read().strip() != "0"
+    except OSError:
+        pass
+    return False
 
 
 def fb_write(im):
@@ -270,18 +287,136 @@ class Player:
         self.black = Image.new("RGB", (PANEL_W, PANEL_H))
         self.pre = {}                     # url -> bytes of the next picture, fetched while the current one shows
         self.pre_lock = threading.Lock()
+        self.paused = None                # monotonic time the screen went off: slideshow waits until on again
+        self.last_status = {}
+        self._http_lock = threading.Lock()
+        self._http_pool = {}              # (scheme, host, port) -> [(HTTPConnection, last_used_monotonic), ...]
         signal.signal(signal.SIGUSR1, lambda *_: self.wake.set())
         signal.signal(signal.SIGTERM, self._quit)
         os.makedirs(CACHE_DIR, exist_ok=True)
 
     def _quit(self, *_):
+        self._close_http()
         self.video.stop()
         self.panel.stop()
         os._exit(0)
 
-    def get(self, url, timeout=10):
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.read()
+    def _http_borrow(self, key, timeout):
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            lock = self._http_lock = threading.Lock()
+            self._http_pool = {}
+        now = time.monotonic()
+        with lock:
+            bucket = self._http_pool.get(key)
+            while bucket:
+                conn, ts = bucket.pop()
+                if now - ts < 55.0 and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn, True
+                    except OSError:
+                        pass
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        scheme, host, port = key
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return cls(host, port, timeout=timeout), False
+
+    def _http_return(self, key, conn):
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        now = time.monotonic()
+        with lock:
+            bucket = self._http_pool.setdefault(key, [])
+            if len(bucket) < 2 and conn.sock is not None:
+                bucket.append((conn, now))
+                return
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _close_http(self):
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            return
+        with lock:
+            for bucket in self._http_pool.values():
+                for conn, _ in bucket:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._http_pool.clear()
+
+    def get(self, url, timeout=10, accept_gzip=None):
+        cur_url = url
+        for _ in range(5):
+            parsed = urllib.parse.urlsplit(cur_url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+                with urllib.request.urlopen(cur_url, timeout=timeout) as r:
+                    return r.read()
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            key = (parsed.scheme, parsed.hostname, port)
+            target = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+            use_gzip = ("/api/frame/" in (parsed.path or "")) if accept_gzip is None else bool(accept_gzip)
+            headers = {"User-Agent": "eo1bian"}
+            if use_gzip:
+                headers["Accept-Encoding"] = "gzip"
+            last_err = None
+            for _attempt in range(2):
+                conn, reused = self._http_borrow(key, timeout)
+                try:
+                    conn.putrequest("GET", target, skip_accept_encoding=True)
+                    for hk, hv in headers.items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    status = resp.status
+                    reason = resp.reason
+                    resp_headers = resp.headers
+                    keep = not resp.will_close and conn.sock is not None
+                except (http.client.HTTPException, OSError) as e:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    last_err = e
+                    if reused:
+                        continue
+                    raise
+                if keep:
+                    self._http_return(key, conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if status in (301, 302, 303, 307, 308):
+                    loc = resp_headers.get("Location")
+                    if loc:
+                        cur_url = urllib.parse.urljoin(cur_url, loc)
+                        break
+                if status >= 400:
+                    raise urllib.error.HTTPError(cur_url, status, reason, resp_headers, None)
+                ce = (resp_headers.get("Content-Encoding") or "").lower()
+                if "gzip" in ce and data:
+                    data = gzip.decompress(data)
+                return data
+            else:
+                if last_err is not None:
+                    raise last_err
+        raise urllib.error.URLError("too many redirects")
 
     def fetch(self, url):
         with self.pre_lock:
@@ -311,9 +446,10 @@ class Player:
         threading.Thread(target=run, daemon=True).start()
 
     def status(self, **kw):
+        self.last_status = kw
         try:
             with open(STATUS + ".tmp", "w") as f:
-                json.dump(dict(kw, at=time.time()), f)
+                json.dump(dict(kw, at=time.time(), paused=bool(getattr(self, "paused", None))), f)
             os.replace(STATUS + ".tmp", STATUS)
         except OSError:
             pass
@@ -368,6 +504,8 @@ class Player:
             if self.key != "blank":
                 self.leave_video()
                 self.panel.show(self.black, min(fade, 1.0))
+                self.video_poster = None
+                self.poster = None
                 self.key = "blank"
                 self.status(showing="blank")
             return
@@ -402,6 +540,8 @@ class Player:
                     return
                 log("image", item.get("id"), url)
                 self.show_image(self.fetch(url), fade)
+                self.video_poster = None
+                self.poster = None
             self.key = key
             self.status(showing=typ or "image", id=item.get("id"), url=item.get("url"), title=item.get("title"))
         except Exception as e:  # noqa: BLE001 - keep showing what is up, retry at the next poll
@@ -417,13 +557,33 @@ class Player:
             self.panel.show(self.black, 0)
         fails = 0
         while True:
+            self.wake.clear()
             delay = 10.0
+            if screen_off():                       # paused while the screen is off (the agent wakes us on a change)
+                if not self.paused:
+                    self.paused = time.monotonic()
+                    if self.video.playing:
+                        self.video.stop()
+                        self.panel.show(self.black, 0)   # no video decoding in the dark; it restarts when on
+                        self.key = None
+                    self.status(**self.last_status)
+                    log("screen off: slideshow paused")
+                notify("WATCHDOG=1")
+                self.wake.wait(30)
+                continue
+            if self.paused:
+                self.paused = None
+                self.status(**self.last_status)
+                log("screen on: slideshow resumed")
             if self.video.failed:
                 self.video.failed = False
                 self.video.stop()
                 log("video does not play, showing its poster", self.poster)
                 try:
-                    if self.poster:
+                    if self.video_poster is not None:
+                        self.panel.show(self.video_poster, 0)
+                        self.status(showing="poster", url=self.poster)
+                    elif self.poster:
                         self.show_image(self.fetch(self.poster), 0)
                         self.status(showing="poster", url=self.poster)
                 except Exception as e:  # noqa: BLE001
@@ -446,7 +606,6 @@ class Player:
                     log("server not reachable:", e)
             notify("WATCHDOG=1")
             self.wake.wait(delay)
-            self.wake.clear()
 
 
 if __name__ == "__main__":
