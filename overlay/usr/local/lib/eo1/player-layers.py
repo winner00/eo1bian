@@ -16,6 +16,8 @@ off and no CPU copy of video frames.
 Started by player-start when eo1-layers exists and eo1.conf does not say compositor=classic (player.py with
 eo1-show + eo1-video is the fallback). SIGUSR1 = poll now. Writes /run/eo1-player.json.
 """
+import gzip
+import http.client
 import io
 import json
 import os
@@ -24,6 +26,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from PIL import Image, ImageOps
@@ -866,6 +870,9 @@ class Player:
         self.pre = {}                     # url -> bytes of the next picture, fetched while the current one shows
         self.pre_busy = None
         self.pre_lock = threading.Lock()
+        self._cur_img = None              # (url, bytes) of the active HTTP image: avoids re-downloading on clock/settings redraws
+        self._http_lock = threading.Lock()
+        self._http_pool = {}              # (scheme, host, port) -> [(HTTPConnection, last_used_monotonic), ...]
         self.video_busy = None            # native URL of a video being prefetched
         self.video_lock = threading.Lock()
         signal.signal(signal.SIGUSR1, lambda *_: self.wake.set())
@@ -876,17 +883,141 @@ class Player:
         self.stopping = True
         self.wake.set()
 
-    def get(self, url, timeout=10):
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.read()
+    def _http_borrow(self, key, timeout):
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            lock = self._http_lock = threading.Lock()
+            self._http_pool = {}
+        now = time.monotonic()
+        with lock:
+            bucket = self._http_pool.get(key)
+            while bucket:
+                conn, ts = bucket.pop()
+                if now - ts < 55.0 and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn, True
+                    except OSError:
+                        pass
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        scheme, host, port = key
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return cls(host, port, timeout=timeout), False
+
+    def _http_return(self, key, conn):
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        now = time.monotonic()
+        with lock:
+            bucket = self._http_pool.setdefault(key, [])
+            if len(bucket) < 2 and conn.sock is not None:
+                bucket.append((conn, now))
+                return
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _close_http(self):
+        lock = getattr(self, "_http_lock", None)
+        if lock is None:
+            return
+        with lock:
+            for bucket in self._http_pool.values():
+                for conn, _ in bucket:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._http_pool.clear()
+
+    def get(self, url, timeout=10, accept_gzip=None):
+        cur_url = url
+        for _ in range(5):
+            parsed = urllib.parse.urlsplit(cur_url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+                with urllib.request.urlopen(cur_url, timeout=timeout) as r:
+                    return r.read()
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            key = (parsed.scheme, parsed.hostname, port)
+            target = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+            use_gzip = ("/api/frame/" in (parsed.path or "")) if accept_gzip is None else bool(accept_gzip)
+            headers = {"User-Agent": "eo1bian"}
+            if use_gzip:
+                headers["Accept-Encoding"] = "gzip"
+            last_err = None
+            for _attempt in range(2):
+                conn, reused = self._http_borrow(key, timeout)
+                try:
+                    conn.putrequest("GET", target, skip_accept_encoding=True)
+                    for hk, hv in headers.items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    status = resp.status
+                    reason = resp.reason
+                    resp_headers = resp.headers
+                    keep = not resp.will_close and conn.sock is not None
+                except (http.client.HTTPException, OSError) as e:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    last_err = e
+                    if reused:
+                        continue
+                    raise
+                if keep:
+                    self._http_return(key, conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if status in (301, 302, 303, 307, 308):
+                    loc = resp_headers.get("Location")
+                    if loc:
+                        cur_url = urllib.parse.urljoin(cur_url, loc)
+                        break
+                if status >= 400:
+                    raise urllib.error.HTTPError(cur_url, status, reason, resp_headers, None)
+                ce = (resp_headers.get("Content-Encoding") or "").lower()
+                if "gzip" in ce and data:
+                    data = gzip.decompress(data)
+                return data
+            else:
+                if last_err is not None:
+                    raise last_err
+        raise urllib.error.URLError("too many redirects")
 
     def fetch(self, url):
         if url.startswith("file://"):            # the GitHub gallery on the frame's own storage
+            self._cur_img = None
             with open(url[7:], "rb") as f:
                 return f.read()
-        with self.pre_lock:
-            data = self.pre.pop(url, None)
-        return data if data is not None else self.get(self.base + url)
+        cur = getattr(self, "_cur_img", None)
+        if cur is not None and cur[0] == url:
+            return cur[1]
+        lock = getattr(self, "pre_lock", None)
+        if lock is not None:
+            with lock:
+                data = self.pre.pop(url, None)
+        else:
+            data = getattr(self, "pre", {}).pop(url, None)
+        if data is None:
+            data = self.get(self.base + url)
+        self._cur_img = (url, data)
+        return data
 
     def prefetch(self, item):
         """Download the next item in the background, so the switch at the end of the current one starts at
@@ -904,6 +1035,9 @@ class Player:
         if item.get("type") not in (None, "image") or not item.get("url"):
             return
         url = item["url"]
+        cur = getattr(self, "_cur_img", None)
+        if cur is not None and cur[0] == url:
+            return
         with self.pre_lock:
             if url in self.pre or url == self.pre_busy:
                 return
@@ -1010,6 +1144,7 @@ class Player:
                 self.panel.show(self.black, min(fade, 1.0))
                 self.key = "blank"
                 self._base_key = None
+                self._cur_img = None
                 self.status(showing="blank")
             return
         if not item:
@@ -1181,6 +1316,7 @@ class Player:
                 notify("WATCHDOG=1")
                 self.wake.wait(delay)
         finally:
+            self._close_http()
             self.panel.stop()
 
 

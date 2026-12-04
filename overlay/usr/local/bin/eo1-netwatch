@@ -19,7 +19,7 @@ gw_ok() {
 	# some routers drop ICMP to the gateway: check if the gateway answered ARP or serves DNS/HTTP/HTTPS
 	ip neigh show to "$gw" 2>/dev/null | grep -qE 'REACHABLE|DELAY' && return 0
 	for p in 80 443 53; do
-		curl -s --connect-timeout 2 -m 2 -o /dev/null "http://$gw:$p/" 2>/dev/null
+		curl -sI --connect-timeout 2 -m 2 -o /dev/null "http://$gw:$p/" 2>/dev/null
 		rc=$?
 		[ "$rc" -eq 0 ] || [ "$rc" -eq 52 ] || [ "$rc" -eq 56 ] && return 0
 	done
@@ -35,7 +35,7 @@ fi
 sleep 100
 SERVER=$(sed -n 's/^server=//p' /etc/eo1/eo1.conf 2>/dev/null)
 ORIGIN=$(echo "$SERVER" | sed -n 's#^\(https\?://[^/]*\).*#\1#p')
-if [ ! -e /run/eo1-setup-ap.json ] && ! { [ -n "$ORIGIN" ] && curl -s -m 5 -o /dev/null "$ORIGIN/healthz"; } && ! gw_ok; then
+if [ ! -e /run/eo1-setup-ap.json ] && ! { [ -n "$ORIGIN" ] && curl -s --compressed -m 5 -o /dev/null "$ORIGIN/healthz"; } && ! gw_ok; then
 	if [ ! -s "$PROFILE" ]; then
 		note "no Wi-Fi saved: setup Wi-Fi started"
 		eo1-setup-ap start

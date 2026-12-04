@@ -13,6 +13,7 @@ and optionally the boot files (uInitrd, eo1.dtb, zImage, 6x_bootscript). Each is
 when the EO1 shows pictures and has a network, or restores every file and reboots once.
 The channel is /usr/share/eo1/update-repo (owner/name of the GitHub repository), or update_repo= in eo1.txt
 (owner/name, or the http(s) URL of a JSON in the shape of GitHub's releases/latest, e.g. on your own server)."""
+import gzip
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ import urllib.request
 KEY = "/usr/share/eo1/update-key.pem"
 VERSION_FILE = "/etc/eo1bian-version"
 WORK = "/run/eo1-update"
+CACHE_PATH = "/run/eo1-update-cache.json"
 STICK = "/media/eo1usb"
 ALLOWED = ("patches/10-eo1.tar.gz", "uInitrd", "eo1.dtb", "zImage", "6x_bootscript")
 EMMC_DT_STATUS = "/proc/device-tree/soc/bus@2100000/mmc@219c000/status"
@@ -86,21 +88,66 @@ def vtuple(v):
     return (nums, 0, pre_parts)
 
 
+def _read_cache():
+    try:
+        with open(CACHE_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _write_cache(entry):
+    try:
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entry, f)
+        os.replace(tmp, CACHE_PATH)
+    except OSError:
+        pass
+
+
 def latest():
     repo = channel()
     if not repo or repo.lower() in ("off", "none", "disabled"):
         return "", "Updates are disabled in eo1.txt", None
     url = repo if repo.startswith(("http://", "https://")) else "https://api.github.com/repos/%s/releases/latest" % repo
-    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "eo1bian"})
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip",
+        "User-Agent": "eo1bian",
+    }
+    cached = _read_cache()
+    if cached and cached.get("url") == url and cached.get("etag"):
+        headers["If-None-Match"] = cached["etag"]
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            rel = json.load(r)
+            raw = r.read()
+            hdrs = getattr(r, "headers", None)
+            ce = (hdrs.get("Content-Encoding") or "").lower() if hdrs else ""
+            if "gzip" in ce and raw:
+                raw = gzip.decompress(raw)
+            rel = json.loads(raw.decode("utf-8"))
+            etag = hdrs.get("ETag") if hdrs else None
     except urllib.error.HTTPError as e:
+        if e.code == 304 and cached and cached.get("url") == url:
+            if getattr(e, "fp", None) is not None:
+                e.close()
+            return cached.get("tag", ""), cached.get("notes", "") or "", cached.get("asset")
         if e.code == 404:
+            if getattr(e, "fp", None) is not None:
+                e.close()
             return "", "No updates published on %s yet" % repo, None
         raise
     asset = next((a for a in rel.get("assets", []) if a["name"] == "eo1bian-update.tar"), None)
-    return rel.get("tag_name", ""), rel.get("body", "") or "", asset
+    tag = rel.get("tag_name", "")
+    notes = rel.get("body", "") or ""
+    if etag:
+        _write_cache({"url": url, "etag": etag, "tag": tag, "notes": notes, "asset": asset})
+    return tag, notes, asset
 
 
 def _check():
