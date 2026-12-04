@@ -3,8 +3,8 @@
 
   python build.py <repo dir> <out dir>
 
-Pictures become JPEGs that fit the EO1's portrait panel exactly (1080x1920, Lanczos, ICC -> sRGB, 4:4:4,
-quality 92). Videos and GIFs become what the EO1's hardware decoder plays directly:
+Pictures become JPEGs that fit the EO1's portrait panel (up to 1080x1920, Lanczos, ICC -> sRGB, 4:4:4,
+quality 92, progressive). Videos and GIFs become what the EO1's hardware decoder plays directly:
 H.264 Main, exactly 1920x1080, turned 90 degrees clockwise (the portrait panel's raw orientation),
 padded black, 30 fps, short clips repeated to at least 12 s, plus a poster (first frame) for the switch.
 Unchanged sources are not rebuilt (their sha256 is in the previous manifest). Needs Pillow and ffmpeg.
@@ -73,11 +73,11 @@ def build_image(src, dst):
             im = bg
         w, h = im.size
         s = min(W / w, H / h)
-        tw, th = max(1, round(w * s)), max(1, round(h * s))
-        if (tw, th) != (w, h):
-            im = im.resize((tw, th), Image.LANCZOS, reducing_gap=3.0 if tw < w else None)
-            im = im.filter(ImageFilter.UnsharpMask(radius=0.8, percent=35 if tw < w else 20, threshold=2))
-        im.save(dst + ".tmp.jpg", "JPEG", quality=92, subsampling=0, optimize=True)
+        if s < 1:
+            tw, th = max(1, round(w * s)), max(1, round(h * s))
+            im = im.resize((tw, th), Image.LANCZOS, reducing_gap=3.0)
+            im = im.filter(ImageFilter.UnsharpMask(radius=0.8, percent=35, threshold=2))
+        im.save(dst + ".tmp.jpg", "JPEG", quality=92, subsampling=0, optimize=True, progressive=True)
     os.replace(dst + ".tmp.jpg", dst)
 
 
@@ -197,7 +197,7 @@ def main(repo, out):
         except ValueError as e:
             print("control.json is not valid JSON, ignored:", e, flush=True)
     with open(os.path.join(out, "manifest.json.tmp"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=1, ensure_ascii=False)
+        json.dump(manifest, f, separators=(",", ":"), ensure_ascii=False)
     os.replace(os.path.join(out, "manifest.json.tmp"), os.path.join(out, "manifest.json"))
     print("%d items, %d failed, %.1f MB" % (len(items), len(failed),
           sum(it.get("file_size", 0) + it.get("poster_size", 0) for it in items) / 1e6))

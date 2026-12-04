@@ -21,15 +21,20 @@ Only missing or changed files are downloaded; files no longer in the source are 
 renamed, so a power cut never leaves half a picture; the eMMC is written only when the source changes.
 Run by eo1-gallery-sync.timer (2 min after boot, then every minute) and by the agent when settings change.
 """
+import atexit
+import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,9 +50,246 @@ GIT_STORE = ROOT + "/eo1-github"                 # the GitHub gallery checkout (
 ACTIVE = ROOT + "/active"                        # which of the two the player reads
 INDEX = os.path.join(STORE, ".index.json")       # local path -> version (sha256 or source URL) of what is here
 GIT_ENOSPC = "/run/eo1-git-enospc"               # remembers a remote SHA that failed with ENOSPC (stops 1-min wear loop)
+ETAG_CACHE = "/run/eo1-sync-etag.json"           # RAM-only ETag cache for conditional 304 polling (zero eMMC wear)
+IMMICH_CACHE = "/run/eo1-immich-cache.json"      # RAM-only Immich album cache (zero eMMC wear)
+IMMICH_CACHE_TTL = 1200                          # refresh unchanged Immich albums every 20 min for in-place EXIF edits
+GIT_BLOBS_NAME = ".eo1-blobs.json"               # tracks checked-out blob OIDs/sizes for incremental blobless fetch
+GITHUB_API = "https://api.github.com"
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 SAFE_REL_RE = re.compile(r"^(img|vid)/[A-Za-z0-9._-]+$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_HTTP_POOL = {}
+_HTTP_POOL_MAX = 8
+
+
+def _close_http_pool():
+    for conn in list(_HTTP_POOL.values()):
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _HTTP_POOL.clear()
+
+
+atexit.register(_close_http_pool)
+
+
+def _has_header(headers, name):
+    low = name.lower()
+    return any(k.lower() == low for k in (headers or ()))
+
+
+def _with_gzip_header(headers, gzip_ok=True):
+    h = dict(headers or {})
+    if not gzip_ok or _has_header(h, "Accept-Encoding"):
+        return h
+    accept = next((v for k, v in h.items() if k.lower() == "accept"), "")
+    if accept.lower().startswith(("image/", "video/")):
+        return h
+    h["Accept-Encoding"] = "gzip"
+    return h
+
+
+def _is_gzip(headers):
+    ce = headers.get("Content-Encoding") or ""
+    return "gzip" in [p.strip().lower() for p in ce.split(",")]
+
+
+def _load_ram_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_ram_json(path, data):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _proxy_configured():
+    return any(os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"))
+
+
+class _PooledResponse:
+    def __init__(self, key, conn, resp):
+        self._key = key
+        self._conn = conn
+        self._resp = resp
+        self.headers = resp.headers
+        self.status = resp.status
+
+    def read(self, amt=None):
+        return self._resp.read() if amt is None else self._resp.read(amt)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        conn, resp = self._conn, self._resp
+        self._conn = None
+        if exc_type is None and not resp.will_close and resp.isclosed():
+            if len(_HTTP_POOL) >= _HTTP_POOL_MAX:
+                old_key = next(iter(_HTTP_POOL))
+                old_conn = _HTTP_POOL.pop(old_key, None)
+                if old_conn is not None:
+                    try:
+                        old_conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            _HTTP_POOL[self._key] = conn
+        else:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def _http_open(url, headers=None, data=None, timeout=120):
+    """Per-host keep-alive HTTP/HTTPS request with 1x reconnect on stale sockets and redirect handling.
+    Falls back cleanly to urllib.request.urlopen when mocked or when an HTTP proxy is configured."""
+    if urllib.request.urlopen is not _ORIG_URLOPEN or _proxy_configured():
+        req = urllib.request.Request(url, headers=dict(headers or {}), data=data)
+        return urllib.request.urlopen(req, timeout=timeout)
+    cur_url = url
+    cur_headers = dict(headers or {})
+    cur_data = data
+    for _ in range(6):
+        parts = urllib.parse.urlsplit(cur_url)
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https") or not parts.hostname:
+            req = urllib.request.Request(cur_url, headers=cur_headers, data=cur_data)
+            return urllib.request.urlopen(req, timeout=timeout)
+        host = parts.hostname
+        port = parts.port or (443 if scheme == "https" else 80)
+        target = (parts.path or "/") + (("?" + parts.query) if parts.query else "")
+        method = "POST" if cur_data is not None else "GET"
+        key = (scheme, host, port)
+        resp = None
+        conn = None
+        for attempt in range(2):
+            conn = _HTTP_POOL.pop(key, None)
+            reused = conn is not None
+            if conn is None:
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                                       context=ssl.create_default_context())
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            else:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+            try:
+                conn.request(method, target, body=cur_data, headers=cur_headers)
+                resp = conn.getresponse()
+                break
+            except (http.client.HTTPException, OSError) as e:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                if reused and attempt == 0:
+                    continue
+                if isinstance(e, TimeoutError):
+                    raise
+                raise urllib.error.URLError(e) from e
+        if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+            loc = urllib.parse.urljoin(cur_url, resp.getheader("Location"))
+            try:
+                resp.read(65536)
+            except Exception:  # noqa: BLE001
+                pass
+            if not resp.will_close and resp.isclosed():
+                _HTTP_POOL[key] = conn
+            else:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            next_parts = urllib.parse.urlsplit(loc)
+            if (next_parts.scheme.lower(), next_parts.hostname, next_parts.port) != (scheme, host, parts.port):
+                cur_headers = {k: v for k, v in cur_headers.items()
+                               if k.lower() not in ("authorization", "x-api-key")}
+            if resp.status == 303 or (resp.status in (301, 302) and cur_data is not None):
+                cur_data = None
+            cur_url = loc
+            continue
+        if resp.status >= 400 or resp.status == 304:
+            err_body = b""
+            try:
+                err_body = resp.read(65536)
+            except Exception:  # noqa: BLE001
+                pass
+            if not resp.will_close and resp.isclosed():
+                _HTTP_POOL[key] = conn
+            else:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise urllib.error.HTTPError(cur_url, resp.status, resp.reason, resp.headers, io.BytesIO(err_body))
+        return _PooledResponse(key, conn, resp)
+    raise urllib.error.URLError("too many redirects")
+
+
+def _read_response(r, limit=None):
+    cl = int(r.headers.get("Content-Length") or 0)
+    if limit and cl > limit:
+        raise RuntimeError("too big for the EO1 (%d MB)" % (cl >> 20))
+    out = r.read(limit + 1) if limit else r.read()
+    if limit and len(out) > limit:
+        raise RuntimeError("too big for the EO1")
+    if _is_gzip(r.headers) and out:
+        if limit:
+            with gzip.GzipFile(fileobj=io.BytesIO(out)) as gz:
+                out = gz.read(limit + 1)
+            if len(out) > limit:
+                raise RuntimeError("too big for the EO1")
+        else:
+            out = gzip.decompress(out)
+    return out
+
+
+def _get_conditional(url, headers, timeout=60):
+    """GET with Accept-Encoding: gzip and ETag/If-None-Match stored in tmpfs (ETAG_CACHE).
+    Returns (bytes, False) on 200 OK or (None, True) on 304 Not Modified."""
+    etags = _load_ram_json(ETAG_CACHE)
+    etag = etags.get(url)
+    req_headers = _with_gzip_header(headers, gzip_ok=True)
+    if etag and not _has_header(req_headers, "If-None-Match"):
+        req_headers["If-None-Match"] = etag
+    try:
+        with _http_open(url, req_headers, timeout=timeout) as r:
+            body = _read_response(r)
+            new_etag = r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            return None, True
+        raise
+    if new_etag:
+        if etags.get(url) != new_etag:
+            if len(etags) >= 32:
+                etags.clear()
+            etags[url] = new_etag
+            _save_ram_json(ETAG_CACHE, etags)
+    elif url in etags:
+        etags.pop(url, None)
+        _save_ram_json(ETAG_CACHE, etags)
+    return body, False
 
 
 def safe_branch(branch):
@@ -84,16 +326,15 @@ def conf():
     return c
 
 
-def fetch(url, dst, headers, sha=None, fit=False):
+def fetch(url, dst, headers, sha=None, fit=False, immich_size=None):
     """download to dst (via .part, flushed); sha256 checked when the source gives one; fit: a picture made to fit
     the portrait panel first (Immich: the original can be a 50 MB camera file)"""
     if fit:
-        return fetch_fitted(url, dst, headers)
+        return fetch_fitted(url, dst, headers, size=immich_size)
     tmp = dst + ".part"
     h = hashlib.sha256()
-    req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
+        with _http_open(url, headers, timeout=300) as r, open(tmp, "wb") as f:
             while True:
                 b = r.read(1 << 20)
                 if not b:
@@ -147,25 +388,28 @@ def fit_picture(data, dst):
         raise
 
 
-def get(url, headers, timeout=120, data=None, limit=None):
-    req = urllib.request.Request(url, headers=headers, data=data)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        if limit and int(r.headers.get("Content-Length") or 0) > limit:
-            raise RuntimeError("too big for the EO1 (%d MB)" % (int(r.headers["Content-Length"]) >> 20))
-        out = r.read(limit + 1) if limit else r.read()
-        if limit and len(out) > limit:
-            raise RuntimeError("too big for the EO1")
-        return out
+def get(url, headers, timeout=120, data=None, limit=None, gzip_ok=True):
+    req_headers = _with_gzip_header(headers, gzip_ok=gzip_ok)
+    with _http_open(url, req_headers, data=data, timeout=timeout) as r:
+        return _read_response(r, limit=limit)
 
 
-def fetch_fitted(url, dst, headers):
+def fetch_fitted(url, dst, headers, size=None):
     """Immich: the full-size picture (what Immich shows full screen; a JPEG for any original), else its preview
     (1440 pixels) when the full one cannot be read here: a format Pillow does not know, a raw camera file over
     30 MB (kept out of the EO1's 1 GB of memory), or a key without the asset.download permission."""
+    img_headers = {k: v for k, v in (headers or {}).items() if k.lower() not in ("accept", "accept-encoding")}
+    img_headers["Accept"] = "image/*,*/*;q=0.8"
+    if "?size=" in url:
+        urls = [url]
+    else:
+        pref = (size or "").strip().lower()
+        sizes = ("preview",) if pref == "preview" else ("fullsize", "preview")
+        urls = [url + "?size=" + s for s in sizes]
     last = None
-    for size in ("fullsize", "preview"):
+    for target in urls:
         try:
-            fit_picture(get(url + "?size=" + size, headers, timeout=300, limit=30 << 20), dst)
+            fit_picture(get(target, img_headers, timeout=300, limit=30 << 20, gzip_ok=False), dst)
             return
         except urllib.error.HTTPError as e:
             last = e
@@ -182,12 +426,15 @@ def fetch_fitted(url, dst, headers):
 # ------------------------------------------------------------------ sources -> (manifest, {path: (url, version, size, sha)})
 def from_github(c):
     repo, branch = c["github_repo"], safe_branch(c.get("github_branch"))
-    token = open(TOKEN).read().strip()
+    with open(TOKEN, encoding="utf-8") as f:
+        token = f.read().strip()
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github.raw",
                "User-Agent": "eo1-gallery-sync", "X-GitHub-Api-Version": "2022-11-28"}
-    url = lambda p: "https://api.github.com/repos/%s/contents/%s?ref=%s" % (repo, p, urllib.parse.quote(branch, safe=""))
-    with urllib.request.urlopen(urllib.request.Request(url("manifest.json"), headers=headers), timeout=60) as r:
-        manifest = json.loads(r.read())
+    url = lambda p: "%s/repos/%s/contents/%s?ref=%s" % (GITHUB_API, repo, p, urllib.parse.quote(branch, safe=""))
+    raw, not_modified = _get_conditional(url("manifest.json"), headers, timeout=60)
+    if not_modified:
+        return None, None, headers
+    manifest = json.loads(raw)
     files = {}
     valid_items = []
     for it in manifest.get("items", []):
@@ -215,7 +462,8 @@ def immich_assets(base, headers, album):
     try:
         while page and page not in seen_pages and len(seen_pages) < 500:
             seen_pages.add(page)
-            body = json.dumps({"albumIds": [album], "page": page, "size": 500, "withExif": True}).encode()
+            body = json.dumps({"albumIds": [album], "type": "IMAGE", "isTrashed": False,
+                               "page": page, "size": 500, "withExif": True}).encode()
             r = json.loads(get(base + "/api/search/metadata", dict(headers, **{"Content-Type": "application/json"}),
                                data=body))
             out += r.get("assets", {}).get("items", [])
@@ -230,36 +478,78 @@ def immich_assets(base, headers, album):
 
 def from_immich(c):
     base = c["immich_url"].rstrip("/")
-    headers = {"x-api-key": open(IMMICH_KEY).read().strip(), "Accept": "application/json",
-               "User-Agent": "eo1-gallery-sync"}
+    with open(IMMICH_KEY, encoding="utf-8") as f:
+        api_key = f.read().strip()
+    api_headers = {"x-api-key": api_key, "Accept": "application/json",
+                   "User-Agent": "eo1-gallery-sync"}
+    img_headers = {"x-api-key": api_key, "Accept": "image/*,*/*;q=0.8",
+                   "User-Agent": "eo1-gallery-sync"}
     albums = [a.strip() for a in c.get("immich_albums", "").split(",") if a.strip()]
     if not albums:
         raise RuntimeError("no Immich album chosen")
+    pref_size = (c.get("immich_size") or "").strip().lower()
+    cache = _load_ram_json(IMMICH_CACHE)
+    cache_dirty = False
+    now = time.time()
     items, files, seen = [], {}, set()
     for album in albums:
         if not SAFE_ID_RE.fullmatch(album):
             raise RuntimeError("invalid Immich album id")
-        info = json.loads(get(base + "/api/albums/%s?withoutAssets=true" % album, headers))
+        info = json.loads(get(base + "/api/albums/%s?withoutAssets=true" % album, api_headers))
         name = (info.get("albumName") or "Immich").strip()
-        for a in immich_assets(base, headers, album):
-            aid = a.get("id")
-            if a.get("type") != "IMAGE" or a.get("isTrashed") or not isinstance(aid, str) \
-                    or not SAFE_ID_RE.fullmatch(aid) or aid in seen:
-                continue                             # videos: later; an asset in two albums: once
+        has_sig = any(info.get(k) is not None for k in ("updatedAt", "assetCount", "lastModifiedAssetTimestamp"))
+        sig = [
+            name,
+            info.get("updatedAt") or "",
+            info.get("assetCount"),
+            info.get("lastModifiedAssetTimestamp") or "",
+        ]
+        ckey = base + "|" + album
+        cached = cache.get(ckey) if has_sig else None
+        if (isinstance(cached, dict) and cached.get("sig") == sig
+                and (now - float(cached.get("ts") or 0)) < IMMICH_CACHE_TTL
+                and isinstance(cached.get("entries"), list)):
+            entries = cached["entries"]
+        else:
+            entries = []
+            for a in immich_assets(base, api_headers, album):
+                aid = a.get("id")
+                if a.get("type") != "IMAGE" or a.get("isTrashed") or not isinstance(aid, str) \
+                        or not SAFE_ID_RE.fullmatch(aid):
+                    continue                             # videos: later
+                exif = a.get("exifInfo") or {}
+                entries.append({
+                    "aid": aid,
+                    "version": "%s|%s" % (a.get("checksum"), a.get("thumbhash")),
+                    "title": (exif.get("description") or "").strip()[:120],
+                    "taken": a.get("fileCreatedAt") or a.get("localDateTime") or "",
+                })
+            if has_sig:
+                cache[ckey] = {"sig": sig, "ts": now, "entries": entries}
+                cache_dirty = True
+        for e in entries:
+            aid = e["aid"]
+            if aid in seen:
+                continue                             # an asset in two albums: once
             seen.add(aid)
             p = "img/im-%s.jpg" % aid
+            u = base + "/api/assets/%s/thumbnail" % aid
+            if pref_size == "preview":
+                u += "?size=preview"
             # a new version only when the picture itself changed (checksum) or was edited (rotated: thumbhash)
-            version = "%s|%s" % (a.get("checksum"), a.get("thumbhash"))
-            files[p] = (base + "/api/assets/%s/thumbnail" % aid, version, 0, None)
-            exif = a.get("exifInfo") or {}
+            files[p] = (u, e["version"], 0, None)
             items.append({"id": "im-" + aid, "type": "image", "file": p, "album": name,
-                          "title": (exif.get("description") or "").strip()[:120],
-                          "taken": a.get("fileCreatedAt") or a.get("localDateTime") or ""})
+                          "title": e["title"], "taken": e["taken"]})
+    if cache_dirty:
+        if len(cache) > 64:
+            for k in sorted(cache, key=lambda k: float((cache.get(k) or {}).get("ts") or 0))[:-32]:
+                cache.pop(k, None)
+        _save_ram_json(IMMICH_CACHE, cache)
     items.sort(key=lambda it: it["taken"])           # oldest first, as the album in Immich
     for it in items:
         del it["taken"]
     manifest = {"version": 1, "from": "immich", "settings": {"shuffle": True}, "items": items}
-    return manifest, files, headers
+    return manifest, files, img_headers
 
 
 def from_server(c):
@@ -267,8 +557,10 @@ def from_server(c):
         raise RuntimeError("no server configured")
     base = c["server"].split("/frame")[0]
     headers = {"User-Agent": "eo1-gallery-sync"}
-    with urllib.request.urlopen(base + "/api/frame/playlist?scr=1080x1920", timeout=30) as r:
-        pl = json.loads(r.read())
+    raw, not_modified = _get_conditional(base + "/api/frame/playlist?scr=1080x1920", headers, timeout=30)
+    if not_modified:
+        return None, None, headers
+    pl = json.loads(raw)
     items, files = [], {}
     for it in pl.get("items", []):
         typ = it.get("type") or "image"
@@ -329,7 +621,9 @@ def git_sync(c):
     try:
         shutil.copyfile(KNOWN_HOSTS, kh_tmp)
         env = dict(os.environ, GIT_SSH_COMMAND="ssh -i %s -o IdentitiesOnly=yes -o BatchMode=yes "
-                   "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s" % (key_tmp, kh_tmp))
+                   "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s "
+                   "-o ControlMaster=auto -o ControlPath=/run/eo1-git-ssh-%%r@%%h:%%p -o ControlPersist=30"
+                   % (key_tmp, kh_tmp))
 
         def git(*a, check=True):
             r = subprocess.run(["git", "-C", GIT_STORE] + list(a), capture_output=True, text=True, env=env, timeout=1800)
@@ -364,10 +658,96 @@ def git_leftovers():
         log("removed %d MB left behind by an interrupted sync" % (freed >> 20))
 
 
+def _git_reset_objects(gd):
+    def force(fn, path, _):                      # git makes its packs read-only: allow and try again
+        os.chmod(path, 0o644)
+        fn(path)
+    shutil.rmtree(os.path.join(gd, "objects"), onerror=force)
+    if os.path.exists(os.path.join(gd, "objects")):
+        raise RuntimeError("could not clear the old gallery objects")
+    os.makedirs(os.path.join(gd, "objects", "pack"), exist_ok=True)
+    os.makedirs(os.path.join(gd, "objects", "info"), exist_ok=True)
+    for n in ("index", "shallow", "FETCH_HEAD", "ORIG_HEAD", "packed-refs"):
+        try:
+            os.remove(os.path.join(gd, n))
+        except OSError:
+            pass
+    # refs too: a ref to the old build (refs/remotes/origin/...) makes the fetch bring the old build back
+    shutil.rmtree(os.path.join(gd, "refs"), ignore_errors=True)
+    os.makedirs(os.path.join(gd, "refs", "heads"), exist_ok=True)
+    os.makedirs(os.path.join(gd, "refs", "tags"), exist_ok=True)
+    shutil.rmtree(os.path.join(gd, "logs"), ignore_errors=True)
+    with open(os.path.join(gd, "HEAD"), "w") as f:
+        f.write("ref: refs/heads/eo1-none" + chr(10))
+
+
+def _parse_ls_tree(out):
+    blobs = {}
+    if not out:
+        return blobs
+    for rec in out.split("\x00"):
+        if not rec:
+            continue
+        meta, sep, path = rec.partition("\t")
+        if not sep or not path or path.startswith("/") or ".." in path.split("/") \
+                or path in (".git", GIT_BLOBS_NAME) or path.startswith(".git/"):
+            continue
+        parts = meta.split()
+        if len(parts) >= 3 and parts[1] == "blob":
+            blobs[path] = parts[2]
+    return blobs
+
+
+def _load_git_blobs(blobs_path):
+    try:
+        with open(blobs_path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            continue
+        if isinstance(v, dict) and isinstance(v.get("oid"), str):
+            out[k] = {"oid": v["oid"], "size": v.get("size")}
+        elif isinstance(v, str):
+            out[k] = {"oid": v, "size": None}
+    return out
+
+
+def _save_git_blobs(blobs_path, tree_blobs):
+    base_real = os.path.realpath(GIT_STORE)
+    data = {}
+    for path, oid in tree_blobs.items():
+        dst = os.path.realpath(os.path.join(base_real, path))
+        if not dst.startswith(base_real + os.sep):
+            continue
+        try:
+            size = os.path.getsize(dst)
+        except OSError:
+            continue
+        data[path] = {"oid": oid, "size": size}
+    tmp = blobs_path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, blobs_path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def git_update(git, url, branch):
     """Bring the checkout to the branch's latest build; returns True when it changed. The gallery template makes a
-    fresh commit for every build, so a change downloads the whole build again: the old objects are dropped
-    BEFORE the download (the checkout the player shows stays), so the store peaks at two copies, not three."""
+    fresh commit for every build, so a change downloads the whole build again unless incremental blobless fetch can
+    reuse unchanged working-tree blobs: the old objects are dropped BEFORE the download (the checkout the player
+    shows stays), so the store peaks at two copies, not three."""
     branch = safe_branch(branch)
     git_leftovers()                              # first: a stale config.lock stops even "git remote"
     if not os.path.isdir(os.path.join(GIT_STORE, ".git")):
@@ -393,45 +773,94 @@ def git_update(git, url, branch):
         pass
     # the old build's objects out first: HEAD unborn, no index, no packs (the files on disk stay and keep playing)
     gd = os.path.join(GIT_STORE, ".git")
+    blobs_path = os.path.join(GIT_STORE, GIT_BLOBS_NAME)
+    prev_blobs = _load_git_blobs(blobs_path)
+    _git_reset_objects(gd)
 
-    def force(fn, path, _):                      # git makes its packs read-only: allow and try again
-        os.chmod(path, 0o644)
-        fn(path)
-    shutil.rmtree(os.path.join(gd, "objects"), onerror=force)
-    if os.path.exists(os.path.join(gd, "objects")):
-        raise RuntimeError("could not clear the old gallery objects")
-    os.makedirs(os.path.join(gd, "objects", "pack"), exist_ok=True)
-    os.makedirs(os.path.join(gd, "objects", "info"), exist_ok=True)
-    for n in ("index", "shallow", "FETCH_HEAD", "ORIG_HEAD", "packed-refs"):
+    incremental_ok = False
+    new = None
+    tree_blobs = None
+    if prev_blobs:
         try:
-            os.remove(os.path.join(gd, n))
-        except OSError:
-            pass
-    # refs too: a ref to the old build (refs/remotes/origin/...) makes the fetch bring the old build back
-    shutil.rmtree(os.path.join(gd, "refs"), ignore_errors=True)
-    os.makedirs(os.path.join(gd, "refs", "heads"), exist_ok=True)
-    os.makedirs(os.path.join(gd, "refs", "tags"), exist_ok=True)
-    shutil.rmtree(os.path.join(gd, "logs"), ignore_errors=True)
-    with open(os.path.join(gd, "HEAD"), "w") as f:
-        f.write("ref: refs/heads/eo1-none" + chr(10))
-    try:
-        git("fetch", "-q", "--depth", "1", "origin", "--", branch)
-    except Exception as e:
-        git_leftovers()                          # never leave a half pack behind to fill the partition
-        if "No space left on device" in str(e) or shutil.disk_usage(GIT_STORE).free < (32 << 20):
-            try:
-                with open(GIT_ENOSPC, "w") as f:
-                    json.dump({"sha": remote[0], "free": shutil.disk_usage(GIT_STORE).free}, f)
-            except OSError:
-                pass
-        raise
+            git("fetch", "-q", "--depth", "1", "--no-tags", "--filter=blob:none", "origin", "--", branch)
+            new = git("rev-parse", "FETCH_HEAD")
+            raw_tree = git("ls-tree", "-r", "-z", "FETCH_HEAD")
+            tree_blobs = _parse_ls_tree(raw_tree)
+            if not tree_blobs:
+                raise RuntimeError("empty tree from ls-tree")
+            base_real = os.path.realpath(GIT_STORE)
+            changed_paths = []
+            for path, oid in tree_blobs.items():
+                dst = os.path.realpath(os.path.join(base_real, path))
+                if not dst.startswith(base_real + os.sep):
+                    raise RuntimeError("unsafe tree path: %r" % (path,))
+                prev_info = prev_blobs.get(path)
+                same = False
+                if prev_info and prev_info.get("oid") == oid and os.path.isfile(dst):
+                    prev_size = prev_info.get("size")
+                    if prev_size is None or os.path.getsize(dst) == prev_size:
+                        same = True
+                if not same:
+                    changed_paths.append(path)
+            # check out media before manifest.json so interrupted updates leave manifest consistent
+            changed_paths.sort(key=lambda p: (p == "manifest.json", p))
+            for i in range(0, len(changed_paths), 100):
+                git("checkout", "FETCH_HEAD", "--", *changed_paths[i:i + 100])
+            for path in prev_blobs:
+                if path not in tree_blobs:
+                    dst = os.path.realpath(os.path.join(base_real, path))
+                    if dst.startswith(base_real + os.sep):
+                        try:
+                            os.remove(dst)
+                        except OSError:
+                            pass
+                        parent = os.path.dirname(dst)
+                        while parent != base_real and parent.startswith(base_real + os.sep):
+                            try:
+                                os.rmdir(parent)
+                            except OSError:
+                                break
+                            parent = os.path.dirname(parent)
+            git("update-ref", "--no-deref", "HEAD", new)
+            incremental_ok = True
+        except Exception as e:  # noqa: BLE001 - fall back to full shallow fetch
+            git_leftovers()
+            if "No space left on device" in str(e) or shutil.disk_usage(GIT_STORE).free < (32 << 20):
+                try:
+                    with open(GIT_ENOSPC, "w") as f:
+                        json.dump({"sha": remote[0], "free": shutil.disk_usage(GIT_STORE).free}, f)
+                except OSError:
+                    pass
+                raise
+            log("gallery (github, git): blobless fetch fallback:", e)
+            _git_reset_objects(gd)
+            git("config", "--unset", "remote.origin.partialclonefilter", check=False)
+            git("config", "--unset", "remote.origin.promisor", check=False)
+
+    if not incremental_ok:
+        try:
+            git("fetch", "-q", "--depth", "1", "--no-tags", "origin", "--", branch)
+        except Exception as e:
+            git_leftovers()                          # never leave a half pack behind to fill the partition
+            if "No space left on device" in str(e) or shutil.disk_usage(GIT_STORE).free < (32 << 20):
+                try:
+                    with open(GIT_ENOSPC, "w") as f:
+                        json.dump({"sha": remote[0], "free": shutil.disk_usage(GIT_STORE).free}, f)
+                except OSError:
+                    pass
+            raise
+        new = git("rev-parse", "FETCH_HEAD")
+        git("-c", "advice.detachedHead=false", "checkout", "-q", "-f", "--detach", "FETCH_HEAD")
+        git("clean", "-q", "-f", "-d")
+        raw_tree = git("ls-tree", "-r", "-z", "FETCH_HEAD", check=False)
+        tree_blobs = _parse_ls_tree(raw_tree)
+
     try:
         os.remove(GIT_ENOSPC)
     except OSError:
         pass
-    new = git("rev-parse", "FETCH_HEAD")
-    git("-c", "advice.detachedHead=false", "checkout", "-q", "-f", "--detach", "FETCH_HEAD")
-    git("clean", "-q", "-f", "-d")
+    if tree_blobs:
+        _save_git_blobs(blobs_path, tree_blobs)
     # no "git gc": only the new build was fetched, and repacking it would need room for a whole third copy
     git_leftovers()
     log("gallery (github, git): now at", new[:12])
@@ -473,11 +902,22 @@ def main():
         mode = "server"
     os.makedirs(os.path.join(STORE, "img"), exist_ok=True)
     os.makedirs(os.path.join(STORE, "vid"), exist_ok=True)
+    if mode in ("github", "server") and not os.path.exists(os.path.join(STORE, "manifest.json")):
+        try:
+            os.remove(ETAG_CACHE)
+        except OSError:
+            pass
     try:
         manifest, files, headers = {"immich": from_immich, "github": from_github, "server": from_server}[mode](c)
     except Exception as e:  # noqa: BLE001 - offline, wrong token, no build yet: keep what is here
         log("%s not available: %s" % (mode, e))
         return 1
+    if manifest is None:
+        changed = set_active("eo1-gallery")
+        log("gallery (%s): unchanged (304)" % mode)
+        if changed and mode in ("github", "immich"):
+            notify_player()
+        return 0
     # free the old git checkout BEFORE downloading new files if switching sources
     if os.path.exists(ACTIVE) and open(ACTIVE).read().strip() != "eo1-gallery":
         shutil.rmtree(GIT_STORE, ignore_errors=True)
@@ -509,7 +949,7 @@ def main():
             failed += 1
             continue
         try:
-            fetch(url, dst, headers, sha, fit=mode == "immich")
+            fetch(url, dst, headers, sha, fit=mode == "immich", immich_size=c.get("immich_size"))
             index[p] = version
             changed += 1
             dirty += 1
@@ -522,6 +962,11 @@ def main():
             failed += 1
     if dirty:
         save_index(index)
+    if failed and mode in ("github", "server"):
+        try:
+            os.remove(ETAG_CACHE)
+        except OSError:
+            pass
     # the local manifest lists only what is actually here
     manifest["items"] = [it for it in manifest.get("items", [])
                          if index.get(it.get("file")) and (not it.get("poster") or index.get(it["poster"]))]

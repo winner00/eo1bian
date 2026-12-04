@@ -44,9 +44,8 @@ for p, (u, version, size, sha) in files.items():
     dst = os.path.join(tmp, os.path.basename(p))
     gs.fetch(u, dst, headers, sha, fit=True)
     im = Image.open(dst)
-    check("%s fits 1080x1920 (%dx%d)" % (os.path.basename(p)[:16], im.width, im.height),
-          im.width <= 1080 and im.height <= 1920 and im.format == "JPEG" and (im.width == 1080 or im.height == 1920
-                                                                              or max(im.size) < 1080))
+    check("%s fits 2560x1920 (%dx%d)" % (os.path.basename(p)[:16], im.width, im.height),
+          max(im.width, im.height) <= 2560 and min(im.width, im.height) <= 1920 and im.format == "JPEG")
     check("no .part left", not os.path.exists(dst + ".part"))
 
 # the same pictures again: the same versions (nothing would be downloaded twice)
