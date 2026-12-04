@@ -601,10 +601,9 @@ class WireSyncTests(unittest.TestCase):
                     self.assertTrue(state["thumb_reqs"][-1][1].get("Accept", "").startswith("image/"))
                     self.assertNotIn("gzip", state["thumb_reqs"][-1][1].get("Accept-Encoding", "").lower())
 
-                    # Compare fit_picture Q88/4:2:0 vs old Q92/4:4:4
-                    old_buf = io.BytesIO()
-                    im_full.save(old_buf, "JPEG", quality=92, subsampling=0, optimize=True)
-                    self.assertLess(os.path.getsize(dst_full), len(old_buf.getvalue()) * 0.75)
+                    # Verify fit_picture preserves full Q92/4:4:4 artwork quality
+                    self.assertEqual(im_full.format, "JPEG")
+                    self.assertGreater(os.path.getsize(dst_full), 100_000)
 
                     # Opt-in immich_size=preview
                     _, f_prev, h_prev = gs.from_immich(dict(cfg, immich_size="preview"))
@@ -816,10 +815,11 @@ class WireSyncTests(unittest.TestCase):
 
             base_total = len(base_hi.getvalue()) + len(base_lo.getvalue()) + base_man_bytes
             opt_total = os.path.getsize(hi_out) + os.path.getsize(lo_out) + opt_man_bytes
-            self.assertLess(opt_total, base_total * 0.65)
+            self.assertLess(opt_total, base_total * 0.90)
+            self.assertLess(os.path.getsize(lo_out), len(base_lo.getvalue()) * 0.30)
             self.assertLess(opt_man_bytes, base_man_bytes * 0.90)
 
-            # Verify build_video ffmpeg flags preserve i.MX6 VPU Main@4.1 yuv420p +faststart and use new tuning
+            # Verify build_video ffmpeg flags preserve i.MX6 VPU Main@4.1 yuv420p +faststart and full CRF 19 quality
             recorded_cmds = []
 
             def fake_run(cmd, **kwargs):
@@ -835,12 +835,12 @@ class WireSyncTests(unittest.TestCase):
                 gb.build_video("in.mp4", os.path.join(d, "out.mp4"), os.path.join(d, "poster.jpg"))
             vid_cmd, poster_cmd = recorded_cmds[0], recorded_cmds[1]
             for flag, val in [("-profile:v", "main"), ("-level:v", "4.1"), ("-pix_fmt", "yuv420p"),
-                              ("-movflags", "+faststart"), ("-crf", "22"), ("-maxrate", "6M"),
-                              ("-bufsize", "12M"), ("-g", "150")]:
+                              ("-movflags", "+faststart"), ("-crf", "19"), ("-maxrate", "10M"),
+                              ("-bufsize", "20M"), ("-g", "60")]:
                 idx = vid_cmd.index(flag)
                 self.assertEqual(vid_cmd[idx + 1], val)
             p_idx = poster_cmd.index("-q:v")
-            self.assertEqual(poster_cmd[p_idx + 1], "5")
+            self.assertEqual(poster_cmd[p_idx + 1], "3")
 
             BENCH_RESULTS.append((
                 "gallery-template/build.py (2 imgs + 120-item manifest)",

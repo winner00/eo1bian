@@ -3,8 +3,8 @@
 
   python build.py <repo dir> <out dir>
 
-Pictures become JPEGs that fit the EO1's portrait panel (up to 1080x1920, Lanczos, ICC -> sRGB, 4:2:0,
-quality 88, progressive). Videos and GIFs become what the EO1's hardware decoder plays directly:
+Pictures become JPEGs that fit the EO1's portrait panel (up to 1080x1920, Lanczos, ICC -> sRGB, 4:4:4,
+quality 92, progressive). Videos and GIFs become what the EO1's hardware decoder plays directly:
 H.264 Main, exactly 1920x1080, turned 90 degrees clockwise (the portrait panel's raw orientation),
 padded black, 30 fps, short clips repeated to at least 12 s, plus a poster (first frame) for the switch.
 Unchanged sources are not rebuilt (their sha256 is in the previous manifest). Needs Pillow and ffmpeg.
@@ -77,7 +77,7 @@ def build_image(src, dst):
             tw, th = max(1, round(w * s)), max(1, round(h * s))
             im = im.resize((tw, th), Image.LANCZOS, reducing_gap=3.0)
             im = im.filter(ImageFilter.UnsharpMask(radius=0.8, percent=35, threshold=2))
-        im.save(dst + ".tmp.jpg", "JPEG", quality=88, subsampling=2, optimize=True, progressive=True)
+        im.save(dst + ".tmp.jpg", "JPEG", quality=92, subsampling=0, optimize=True, progressive=True)
     os.replace(dst + ".tmp.jpg", dst)
 
 
@@ -106,7 +106,7 @@ def build_video(src, dst, poster):
     cmd = ["ffmpeg", "-y", "-v", "error", "-nostdin"] + (["-stream_loop", str(loops)] if loops else []) + [
         "-i", src, "-an", "-sn", "-vf", ",".join(vf), "-c:v", "libx264", "-preset", "slow",
         "-tune", "animation" if src.lower().endswith(".gif") else "film", "-profile:v", "main", "-level:v", "4.1",
-        "-pix_fmt", "yuv420p", "-crf", "22", "-maxrate", "6M", "-bufsize", "12M", "-g", str(fps_out * 5),
+        "-pix_fmt", "yuv420p", "-crf", "19", "-maxrate", "10M", "-bufsize", "20M", "-g", str(fps_out * 2),
         "-movflags", "+faststart", dst + ".tmp.mp4"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     if r.returncode:
@@ -115,7 +115,7 @@ def build_video(src, dst, poster):
     # poster: the first frame in viewing orientation (the frame shows it if the video cannot play)
     vf = ["transpose=2"] + [f"scale=w='min({W},iw)':h='min({H},ih)':force_original_aspect_ratio=decrease"]
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-i", dst, "-frames:v", "1", "-vf", ",".join(vf),
-                        "-q:v", "5", poster + ".tmp.jpg"], capture_output=True, text=True, timeout=300)
+                        "-q:v", "3", poster + ".tmp.jpg"], capture_output=True, text=True, timeout=300)
     if r.returncode or not os.path.exists(poster + ".tmp.jpg"):
         raise RuntimeError("poster failed: " + r.stderr[-300:])
     os.replace(poster + ".tmp.jpg", poster)

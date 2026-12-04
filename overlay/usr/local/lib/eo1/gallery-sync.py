@@ -376,7 +376,7 @@ def fit_picture(data, dst):
     tmp = dst + ".part"
     try:
         with open(tmp, "wb") as f:
-            im.save(f, "JPEG", quality=88, subsampling=2, optimize=True)
+            im.save(f, "JPEG", quality=92, subsampling=0, optimize=True)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, dst)
