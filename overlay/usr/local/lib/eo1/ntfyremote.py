@@ -17,14 +17,17 @@ Crypto without extra packages: the openssl command (AES-CTR) and Python's hmac. 
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -52,9 +55,17 @@ PLAYER = "/run/eo1-player.json"                  # what the player shows (writte
 FAST_S = 5                                       # after a command: look every 0.2 s for this long
 WATCH_S = 300                                    # a "watch" keeps status coming for 5 minutes
 MAX_AGE_MS = 120_000                             # commands older (or newer) than this are refused
-_state = {"watch_until": 0.0, "watch_mono": 0.0, "nonces": {}, "last_sig": None, "stop": None, "sent": []}
+INLINE_MAX = 3900                                # ntfy inline cap is 4096 B; above this, send as attachment
+_state = {
+    "watch_until": 0.0, "watch_mono": 0.0, "nonces": {}, "last_sig": None,
+    "last_albums_sig": None, "last_pid": None, "force_thumb": False, "gen": 0,
+    "stop": None, "sent": [],
+}
 _kick = threading.Event()                        # a command was carried out: look at the screen again at once
 _lock = threading.Lock()
+_pub_lock = threading.Lock()
+_pub_conns = {}                                  # (scheme, host, port) -> persistent HTTP(S)Connection
+_ssl_ctx = None
 
 
 def log(*a):
@@ -149,7 +160,7 @@ def seal(c, direction, obj):
     iv = secrets.token_bytes(16)
     ct = _ctr(ke, iv, json.dumps(obj, separators=(",", ":")).encode())
     mac = hmac.new(km, direction.encode() + b"|" + iv + ct, hashlib.sha256).digest()
-    return json.dumps({"v": 1, "iv": b64(iv), "ct": b64(ct), "mac": b64(mac)})
+    return json.dumps({"v": 1, "iv": b64(iv), "ct": b64(ct), "mac": b64(mac)}, separators=(",", ":"))
 
 
 def unseal(c, direction, text):
@@ -239,16 +250,28 @@ def run_command(api, cmd):
     if c not in COMMANDS:
         return "unknown command"
     if c == "watch":
+        keepalive = bool(cmd.get("keepalive"))
         with _lock:
             _state["watch_until"] = time.time() + WATCH_S
             _state["watch_mono"] = time.monotonic() + WATCH_S
-            _state["last_sig"] = None             # send the current status now
-        _kick.set()
+            if not keepalive:
+                _state["last_sig"] = None         # send the current status now
+                _state["last_albums_sig"] = None  # include albums for a fresh/reconnected phone
+                _state["gen"] = _state.get("gen", 0) + 1
+        if not keepalive:
+            _kick.set()
         return "watching"
     if c == "thumb":                              # a phone without this picture yet (new phone, cleared cache)
         with _lock:
-            _state["sent"] = []
+            _state["force_thumb"] = True
+            cur = _state.get("last_pid")
+            if cur:
+                if cur in _state["sent"]:
+                    _state["sent"] = [x for x in _state["sent"] if x != cur]
+            elif _state["sent"]:
+                _state["sent"] = _state["sent"][:-1]
             _state["last_sig"] = None
+            _state["gen"] = _state.get("gen", 0) + 1
         _kick.set()
         return "sending the picture again"
     if c == "brightness":
@@ -297,17 +320,88 @@ def run_command(api, cmd):
     return result
 
 
+def _make_pub_conn(scheme, host, port):
+    global _ssl_ctx
+    if scheme == "https":
+        if _ssl_ctx is None:
+            _ssl_ctx = ssl.create_default_context()
+        return http.client.HTTPSConnection(host, port, timeout=30, context=_ssl_ctx)
+    return http.client.HTTPConnection(host, port, timeout=30)
+
+
+def _close_pub_conns():
+    with _pub_lock:
+        for conn in _pub_conns.values():
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _pub_conns.clear()
+
+
 def publish(c, direction, obj):
     body = seal(c, direction, obj).encode()
-    headers = {"Cache": "yes", "Title": "EO1", **auth(c)}
-    if len(body) > 3500:                         # with its small picture: over ntfy's 4 kB message limit
+    headers = {
+        "Cache": "yes",
+        "Title": "EO1",
+        "Connection": "keep-alive",
+        "Accept-Encoding": "gzip",
+        "Content-Length": str(len(body)),
+        **auth(c),
+    }
+    if len(body) > INLINE_MAX:                   # with its small picture: over ntfy's 4 kB message limit
         headers["Filename"] = "s.json"
-    req = urllib.request.Request("%s/%s-s" % (c["server"], c["topic"]), data=body, method="PUT", headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        r.read()
+    u = urllib.parse.urlsplit(c["server"])
+    scheme = u.scheme.lower()
+    host = u.hostname
+    if scheme not in ("http", "https") or not host:
+        req = urllib.request.Request("%s/%s-s" % (c["server"], c["topic"]), data=body, method="PUT", headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
+        return
+    port = u.port or (443 if scheme == "https" else 80)
+    target = "%s/%s-s" % (u.path.rstrip("/"), c["topic"])
+    key = (scheme, host, port)
+    for attempt in range(2):
+        with _pub_lock:
+            conn = _pub_conns.get(key)
+            reused = conn is not None
+            if conn is None:
+                if len(_pub_conns) >= 4:
+                    for old in _pub_conns.values():
+                        try:
+                            old.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    _pub_conns.clear()
+                conn = _make_pub_conn(scheme, host, port)
+                _pub_conns[key] = conn
+            try:
+                conn.request("PUT", target, body=body, headers=headers)
+                r = conn.getresponse()
+                r.read()
+                status, reason, will_close = r.status, r.reason, r.will_close
+                if will_close:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _pub_conns.pop(key, None)
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                _pub_conns.pop(key, None)
+                if reused and attempt == 0:
+                    continue
+                raise
+        if status >= 400:
+            raise urllib.error.HTTPError("%s/%s-s" % (c["server"], c["topic"]), status, reason, None, None)
+        return
 
 
-def file_thumb(showing, width=240):
+def file_thumb(showing, width=200):
     """The small picture from the picture's own file (a gallery JPEG, a video's poster, an upload): at once, sharp,
     no waiting for the cross-fade. None when there is no such file (then the screenshot)."""
     from PIL import Image
@@ -319,13 +413,13 @@ def file_thumb(showing, width=240):
         path = path.replace("/vid/", "/img/")[:-len(".n2.eo1.mp4")] + ".poster.jpg"
     if not path.lower().endswith((".jpg", ".jpeg", ".png")) or not os.path.exists(path):
         return None
-    im = Image.open(path)
-    im.draft("RGB", (width, width * 2))           # JPEG: decode at a small scale (fast on the A9)
-    im = im.convert("RGB")
+    with Image.open(path) as src:
+        src.draft("RGB", (width, width * 2))      # JPEG: decode at a small scale (fast on the A9)
+        im = src.convert("RGB")
     im.thumbnail((width, width * 2))
     import io as _io
     buf = _io.BytesIO()
-    im.save(buf, "JPEG", quality=72)
+    im.save(buf, "JPEG", quality=68, optimize=True, progressive=True)
     return buf.getvalue()
 
 
@@ -354,41 +448,77 @@ def status_loop(c, api, shot, stop):
             try:
                 st = api("status", raw=True) or {}
                 showing = st.get("showing") or {}
+                albums_list = [{"name": a.get("name"), "key": a.get("key"), "count": a.get("count"),
+                                "source": a.get("source")} for a in (st.get("albums") or [])][:50]
+                albums_on = st.get("albumsOn") or []
+                albums_sig = json.dumps([albums_list, albums_on], separators=(",", ":"))
                 sig = json.dumps([showing.get("id"), showing.get("title"), st.get("screenOn"), st.get("wanted"),
-                                  st.get("auto"), st.get("albumsOn"), [a.get("count") for a in st.get("albums") or []],
-                                  st.get("interval"), st.get("shuffle"), st.get("titles"), st.get("edges")])
+                                  st.get("auto"), albums_sig,
+                                  st.get("interval"), st.get("shuffle"), st.get("titles"), st.get("edges")],
+                                 separators=(",", ":"))
+                pid = str(showing.get("id") or "")
                 with _lock:
                     last_sig = _state["last_sig"]
+                    last_albums_sig = _state["last_albums_sig"]
+                    force_thumb = _state["force_thumb"]
+                    already_sent = pid in _state["sent"]
+                    gen = _state.get("gen", 0)
                 if sig != last_sig:
-                    pid = str(showing.get("id") or "")
-                    info = {"id": pid, "title": showing.get("title") or "", "type": showing.get("showing") or showing.get("type") or "",
+                    info = {"id": pid, "title": showing.get("title") or "",
+                            "type": showing.get("showing") or showing.get("type") or "",
                             "screenOn": st.get("screenOn"),
                             "brightness": st.get("brightness") if st.get("auto") else st.get("wanted"),
-                            "nightCap": st.get("nightCap"), "auto": st.get("auto"), "version": st.get("version"),
-                            "albums": [{"name": a.get("name"), "key": a.get("key"), "count": a.get("count"),
-                                        "source": a.get("source")} for a in (st.get("albums") or [])][:50],
-                            "albumsOn": st.get("albumsOn") or [], "interval": st.get("interval"),
+                            "auto": st.get("auto"),
+                            "albumsOn": albums_on, "interval": st.get("interval"),
                             "shuffle": st.get("shuffle"), "titles": st.get("titles"), "edges": st.get("edges")}
-                    publish(c, "s", dict(info, ts=int(time.time() * 1000), thumb=None))
-                    with _lock:
-                        already_sent = pid in _state["sent"]
-                    if pid and not already_sent and st.get("screenOn") is not False:
+                    first_info = dict(info, albums=albums_list) if albums_sig != last_albums_sig else info
+                    need_thumb = bool(pid and (force_thumb or not already_sent) and st.get("screenOn") is not False)
+                    fast_thumb = None
+                    if need_thumb:
                         try:
                             raw = file_thumb(showing)
-                            if raw is None:
+                            if raw is not None:
+                                fast_thumb = base64.b64encode(raw).decode()
+                        except Exception:  # noqa: BLE001 - fall back to slow screenshot or title-only
+                            fast_thumb = None
+                    if fast_thumb:
+                        publish(c, "s", dict(first_info, ts=int(time.time() * 1000), thumb=fast_thumb))
+                        with _lock:
+                            if pid not in _state["sent"]:
+                                _state["sent"] = (_state["sent"] + [pid])[-SENT_MAX:]
+                            _state["last_pid"] = pid
+                            if _state.get("gen", 0) == gen:
+                                _state["force_thumb"] = False
+                                _state["last_albums_sig"] = albums_sig
+                                _state["last_sig"] = sig
+                    else:
+                        publish(c, "s", dict(first_info, ts=int(time.time() * 1000)))
+                        with _lock:
+                            _state["last_pid"] = pid
+                            if _state.get("gen", 0) == gen:
+                                _state["last_albums_sig"] = albums_sig
+                                if not need_thumb:
+                                    _state["force_thumb"] = False
+                        if need_thumb:
+                            thumb = None
+                            try:
                                 stop.wait(1.2)    # a screenshot: let the cross-fade finish first
                                 if stop.is_set():
                                     return
-                                raw = shot(240)
-                            thumb = base64.b64encode(raw).decode()
-                        except Exception:  # noqa: BLE001 - no picture: the title alone was enough
-                            thumb = None
-                        if thumb:
-                            publish(c, "s", dict(info, ts=int(time.time() * 1000), thumb=thumb))
-                            with _lock:
-                                _state["sent"] = (_state["sent"] + [pid])[-SENT_MAX:]
-                    with _lock:
-                        _state["last_sig"] = sig
+                                raw = shot(200)
+                                if raw:
+                                    thumb = base64.b64encode(raw).decode()
+                            except Exception:  # noqa: BLE001 - no picture: the title alone was enough
+                                thumb = None
+                            if thumb:
+                                publish(c, "s", dict(info, ts=int(time.time() * 1000), thumb=thumb))
+                                with _lock:
+                                    if pid not in _state["sent"]:
+                                        _state["sent"] = (_state["sent"] + [pid])[-SENT_MAX:]
+                        with _lock:
+                            if _state.get("gen", 0) == gen:
+                                _state["force_thumb"] = False
+                                _state["last_sig"] = sig
             except Exception as e:  # noqa: BLE001 - offline or ntfy busy: try again
                 log("status:", e)
                 if stop.wait(10):
@@ -457,14 +587,22 @@ def restart():
         _state["stop"] = None
         _state["sent"] = []
         _state["last_sig"] = None
+        _state["last_albums_sig"] = None
+        _state["last_pid"] = None
+        _state["force_thumb"] = False
+        _state["gen"] = _state.get("gen", 0) + 1
         _state["sheet"] = None
         _state["watch_until"] = 0.0
         _state["watch_mono"] = 0.0
         c = load()
         if not c or not _api:
-            return
-        stop = threading.Event()
-        _state["stop"] = stop
+            stop = None
+        else:
+            stop = threading.Event()
+            _state["stop"] = stop
+    _close_pub_conns()
+    if stop is None:
+        return
     _kick.set()
     threading.Thread(target=command_loop, args=(c, _api, stop), daemon=True).start()
     threading.Thread(target=status_loop, args=(c, _api, _shot, stop), daemon=True).start()

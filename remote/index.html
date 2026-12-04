@@ -88,9 +88,9 @@
   .changing #liveBusy { display: block; }
   .changing .row3 button, .changing #liveBr { opacity: .45; pointer-events: none; }
   .sheet { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-  .sheet button { aspect-ratio: 9/16; min-height: 0; padding: 0; border-radius: 8px; background-repeat: no-repeat;
-                  background-origin: padding-box; background-clip: padding-box; background-color: #14110f;
-                  border: 2px solid transparent; overflow: hidden; }
+  .sheet button { aspect-ratio: 9/16; min-height: 0; padding: 0; border-radius: 8px; background-image: var(--sheet);
+                  background-repeat: no-repeat; background-origin: padding-box; background-clip: padding-box;
+                  background-color: #14110f; border: 2px solid transparent; overflow: hidden; }
   .sheet button.on { border-color: var(--accent); }
   .sheet button { position: relative; }
   .sheet button.pick { border-color: var(--accent); }
@@ -263,9 +263,13 @@ const $ = id => document.getElementById(id);
 // this page's version; version.txt next to it is fetched past every cache, and a newer one reloads the page, so a
 // phone (or a page on its home screen) never keeps an old copy
 const PAGE_VERSION = '202611091300';
+let lastVersionCheck = 0;
 async function checkVersion() {
+  const now = Date.now();
+  if (now - lastVersionCheck < 600000) return;
+  lastVersionCheck = now;
   try {
-    const v = (await (await fetch('version.txt?' + Date.now(), {cache: 'no-store'})).text()).trim();
+    const v = (await (await fetch('version.txt?' + now, {cache: 'no-store'})).text()).trim();
     if (v && v !== PAGE_VERSION && sessionStorage.getItem('eo1reloaded') !== v) { sessionStorage.setItem('eo1reloaded', v); location.replace(location.pathname + '?v=' + v + location.hash); }
   } catch (e) {}
 }
@@ -475,30 +479,43 @@ function liveShow(st) {
 // the picture browser stays as you left it: open next time if you had it open (it costs ntfy messages and data,
 // so it never opens by itself for someone who does not use it)
 let browseOpen = false, browseAuto = false, lastLiveAlbumsKey = '', lastLiveBrowseKey = '';
+let liveAlbumCounts = {};
+const liveSheetCache = new Map();
+const sheetCacheKey = a => a + '|' + (liveAlbumCounts[a] ?? '');
 try { browseOpen = localStorage.getItem('eo1browse') === '1'; } catch (e) {}
 function liveBrowseToggle() {
   browseOpen = !browseOpen;
   try { localStorage.setItem('eo1browse', browseOpen ? '1' : '0'); } catch (e) {}
   if (browseOpen) liveBrowse();
-  else { $('liveSheet').innerHTML = ''; $('liveSheetMsg').textContent = ''; $('liveBrowseBtn').textContent = 'Show pictures'; }
+  else { $('liveSheet').innerHTML = ''; $('liveSheet').style.removeProperty('--sheet'); $('liveSheetMsg').textContent = ''; $('liveBrowseBtn').textContent = 'Show pictures'; }
 }
 function liveBrowse() {
   const a = $('liveBrowseAlbum').value;
   if (!a) return;
   $('liveBrowseBtn').textContent = 'Hide pictures';
-  $('liveSheetMsg').textContent = 'Loading the pictures...'; $('liveSheet').innerHTML = '';
+  const cached = liveSheetCache.get(sheetCacheKey(a));
+  if (cached) { liveSheet(cached, true); return; }
+  $('liveSheetMsg').textContent = 'Loading the pictures...'; $('liveSheet').innerHTML = ''; $('liveSheet').style.removeProperty('--sheet');
   liveSend({c: 'sheet', v: a});
   setTimeout(() => { if ($('liveSheetMsg').textContent.startsWith('Loading')) $('liveSheetMsg').textContent = 'No answer yet. Try again.'; }, 20000);
 }
-function liveSheet(sh) {
+function liveSheet(sh, fromCache) {
   // one picture with all the small ones; each button shows its part of it
   if (!isB64(sh.img)) return;
+  if (!fromCache && sh.album) {
+    const k = sheetCacheKey(sh.album);
+    liveSheetCache.delete(k);
+    liveSheetCache.set(k, sh);
+    if (liveSheetCache.size > 8) liveSheetCache.delete(liveSheetCache.keys().next().value);
+  }
+  const box = $('liveSheet');
   $('liveSheetMsg').textContent = sh.items.length + ' pictures in ' + sh.album + '. Tap one to show it.';
-  const url = 'data:image/jpeg;base64,' + sh.img, rows = Math.ceil(sh.items.length / sh.cols);
-  $('liveSheet').innerHTML = sh.items.map((it, n) => {
+  const rows = Math.ceil(sh.items.length / sh.cols);
+  box.style.setProperty('--sheet', `url("data:image/jpeg;base64,${sh.img}")`);
+  box.innerHTML = sh.items.map((it, n) => {
     const x = (n % sh.cols) * 100 / Math.max(1, sh.cols - 1), y = rows > 1 ? Math.floor(n / sh.cols) * 100 / (rows - 1) : 0;
     return `<button data-id="${esc(it.id)}" title="${esc(it.title)}" class="${it.id === liveSt.id ? 'on' : ''}"
-      style="background-image:url(${url});background-size:${sh.cols * 100}% ${rows * 100}%;background-position:${x}% ${y}%"
+      style="background-size:${sh.cols * 100}% ${rows * 100}%;background-position:${x}% ${y}%"
       onclick="livePick(this)"></button>`;
   }).join('');
 }
@@ -520,13 +537,15 @@ function liveAlbumPick(key) {
   // play only this album, and point the picture browser at it, so the two never disagree
   const sel = $('liveBrowseAlbum');
   if (sel.value !== key && [...sel.options].some(o => o.value === key)) {
-    sel.value = key; $('liveSheet').innerHTML = ''; $('liveSheetMsg').textContent = '';
+    sel.value = key; $('liveSheet').innerHTML = ''; $('liveSheet').style.removeProperty('--sheet'); $('liveSheetMsg').textContent = '';
   }
   liveSend({c: 'albums', v: [key]});
   if (browseOpen) liveBrowse();                                   // open: show that album's pictures at once
 }
 function liveAlbums(st) {
   const list = st.albums || [], on = st.albumsOn || [];
+  liveAlbumCounts = {};
+  for (const a of list) liveAlbumCounts[a.key] = a.count;
   const sel = $('liveBrowseAlbum'), keep = sel.value;
   const browseKey = JSON.stringify(list.map(a => [a.key, a.name, a.count]));
   if (browseKey !== lastLiveBrowseKey) {
@@ -571,13 +590,19 @@ function liveConnect() {
       if (st && st.kind === 'sheet') liveSheet(st); else liveShow(st);
     } catch (e) {}
   };
-  let dropped = false;
+  let dropped = false, lastWatchAt = 0;
+  const watch = (keepalive = false) => {
+    if (document.hidden) return;
+    const now = Date.now();
+    if (now - lastWatchAt < 2500) return;                         // coalesce visibilitychange + onopen bursts
+    lastWatchAt = now;
+    liveSend(keepalive ? {c: 'watch', keepalive: true} : {c: 'watch'}, true);
+  };
   liveSource.onerror = () => { dropped = true; $('liveDot').classList.remove('on'); $('liveState').textContent = 'reconnecting...'; };
-  liveSource.onopen = () => { if (dropped) { dropped = false; liveSend({c: 'watch'}, true); } };   // back: ask for the current state
-  const watch = () => { if (!document.hidden) liveSend({c: 'watch'}, true); };
-  watch();
-  liveWatchTimer = setInterval(watch, 240000);                  // the EO1 keeps sending for 5 minutes per "watch"
-  document.addEventListener('visibilitychange', watch);
+  liveSource.onopen = () => { if (dropped) { dropped = false; watch(false); } };   // back: ask for the current state
+  watch(false);
+  liveWatchTimer = setInterval(() => watch(liveLast > 0 && !dropped), 240000);     // silent keepalive while live
+  document.addEventListener('visibilitychange', () => watch(false));
   setTimeout(() => { if (!liveLast) $('liveState').textContent = 'no answer from the EO1 yet (is it on and online?)'; }, 20000);
 }
 function liveForget() {
