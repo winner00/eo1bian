@@ -922,7 +922,7 @@ async function prepareUploadImage(file) {
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, tw, th);
     ctx.drawImage(bmp, 0, 0, tw, th);
     if (bmp.close) bmp.close();
-    const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.88));
+    const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
     if (file.type === 'image/jpeg' && s === 1 && blob && blob.size >= file.size) return file;
     return blob && blob.size ? blob : file;
   } catch (e) {

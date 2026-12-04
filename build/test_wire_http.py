@@ -597,7 +597,7 @@ class WireHttpIntegrationTests(unittest.TestCase):
             "syncUploadSelection",
             'id="liveqr" loading="lazy"',
             "eo1updchk",
-            "0.88",
+            "0.92",
             "blob.size >= file.size",
             "(st.showing || {}).type === 'video'",
             "keysLoaded",
