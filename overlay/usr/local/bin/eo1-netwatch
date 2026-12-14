@@ -1,7 +1,8 @@
 #!/bin/sh
 # Network watch for the NetworkManager-free Wi-Fi (wpa_supplicant@wlan0 + systemd-networkd).
 # 1. 100 s after boot: no network at all -> hand the interface to NetworkManager (the old safety net, so the
-#    frame is never unreachable over SSH because of a wpa/networkd problem).
+#    frame is never unreachable over SSH because of a wpa/networkd problem). Not when the setup Wi-Fi ran this
+#    boot: then a network was just saved on the setup page and eo1-setup-ap try is joining it.
 # 2. Then every minute: the gateway does not answer for 3 checks in a row -> restart wpa_supplicant and
 #    networkd; still nothing after 3 such repairs (~15 min) and the frame has been up for over 6 h -> reboot
 #    (at most one reboot per 6 h, so a router that is simply off does not make the frame reboot all night).
@@ -9,6 +10,10 @@
 #    phone, the screen shows how). With eo1.txt filled in, that network is used and the setup Wi-Fi only comes
 #    when it has not worked for minutes (3.). Nothing is repaired while the setup Wi-Fi runs.
 # 3. Still no network 5 min after the NetworkManager hand-over -> the setup Wi-Fi.
+# 4. While the setup Wi-Fi runs and a network is saved: no phone on it for 5 min (or 30 min since the last try,
+#    phone or not) -> try the saved network again (eo1-setup-ap retry, ~20 s when it is not there; the screen
+#    keeps the setup card), so the EO1 goes back to a router that was off for the night or a power cut by itself.
+# "The gateway answers" is a ping reply, or an ARP reply for a router that ignores ping.
 # Logged to logs/netwatch.txt on the boot partition (only when it acts).
 LOG=/media/eo1usb/logs/netwatch.txt
 note() { eo1-stick-write sh -c "echo \"\$(date) $1\" >> $LOG"; }
@@ -16,7 +21,9 @@ gw_ok() {
 	gw=$(ip route | awk '/^default/ {print $3; exit}')
 	[ -n "$gw" ] || return 1
 	ping -c1 -W3 "$gw" >/dev/null 2>&1 && return 0
-	# some routers drop ICMP to the gateway: check if the gateway answered ARP or serves DNS/HTTP/HTTPS
+	# no ping reply: the ping made the kernel check the router's hardware address, and a router that is there
+	# answers that (ARP) even when it ignores ping; an address the kernel already knew is checked after 5 s
+	sleep 4
 	ip neigh show to "$gw" 2>/dev/null | grep -qE 'REACHABLE|DELAY' && return 0
 	for p in 80 443 53; do
 		curl -sI --connect-timeout 2 -m 2 -o /dev/null "http://$gw:$p/" 2>/dev/null
@@ -25,6 +32,7 @@ gw_ok() {
 	done
 	return 1
 }
+up() { cut -d. -f1 /proc/uptime; }
 [ -e /run/eo1-nm-on ] && exit 0
 PROFILE=/media/eo1usb/state/wifi.nmconnection
 if [ ! -s "$PROFILE" ]; then
@@ -39,6 +47,10 @@ if [ ! -e /run/eo1-setup-ap.json ] && ! { [ -n "$ORIGIN" ] && curl -s --compress
 	if [ ! -s "$PROFILE" ]; then
 		note "no Wi-Fi saved: setup Wi-Fi started"
 		eo1-setup-ap start
+	elif [ -d /run/eo1-ap ]; then
+		# the setup Wi-Fi ran this boot, so the network was just saved on the setup page: eo1-setup-ap try is
+		# joining it (NetworkManager only learns it at the next boot), and try or retry look after the Wi-Fi
+		:
 	else
 		touch /run/eo1-nm-on
 		systemctl stop wpa_supplicant@wlan0.service systemd-networkd.service 2>/dev/null
@@ -52,10 +64,27 @@ if [ ! -e /run/eo1-setup-ap.json ] && ! { [ -n "$ORIGIN" ] && curl -s --compress
 		fi
 	fi
 fi
-bad=0; repairs=0
+bad=0; repairs=0; quiet=; last=; tries=0
 while :; do
 	sleep 60
-	if [ -e /run/eo1-setup-ap.json ]; then bad=0; repairs=0; continue; fi
+	if [ -e /run/eo1-setup-ap.json ]; then
+		bad=0; repairs=0
+		[ -s "$PROFILE" ] || continue
+		# quiet: since when no phone has been on the setup Wi-Fi; last: the last try (or when the setup Wi-Fi was
+		# first seen). A phone that stays on it (it knows the code) holds a try back for 30 min at most.
+		if [ -z "$quiet" ]; then quiet=$(up); last=$quiet; continue; fi
+		iw dev wlan0 station dump 2>/dev/null | grep -q '^Station' && quiet=$(up)
+		[ $(($(up) - quiet)) -ge 300 ] || [ $(($(up) - last)) -ge 1800 ] || continue
+		tries=$((tries + 1))
+		if eo1-setup-ap retry; then
+			note "the saved Wi-Fi works again (try $tries): setup Wi-Fi stopped"
+			quiet=; last=; tries=0
+		else
+			quiet=$(up); last=$quiet
+		fi
+		continue
+	fi
+	quiet=; last=; tries=0
 	[ -e /run/eo1-nm-on ] && continue
 	if gw_ok; then bad=0; repairs=0; continue; fi
 	bad=$((bad + 1))
@@ -64,7 +93,7 @@ while :; do
 	if [ $repairs -le 3 ]; then
 		note "gateway unreachable for 3 min: restarting wpa_supplicant and networkd (repair $repairs)"
 		systemctl restart wpa_supplicant@wlan0.service systemd-networkd.service
-	elif [ "$(cut -d. -f1 /proc/uptime)" -gt 21600 ]; then
+	elif [ "$(up)" -gt 21600 ]; then
 		note "network still down after 3 repairs: rebooting"
 		systemctl reboot
 		exit 0

@@ -6,10 +6,17 @@
                                  (systemd-networkd); the player shows how to join and the setup page's address
   eo1-setup-ap stop              back to the normal Wi-Fi (wpa_supplicant@wlan0 or NetworkManager)
   eo1-setup-ap try SSID          stop, wait up to 45 s for SSID; on failure start again with an error message
+  eo1-setup-ap retry             try the saved network again (a router that was off may be back); the access
+                                 point comes back with the same name, code and screen when the network is not
+                                 there (~15 s) or does not connect. Exit 0 connected, 1 not, 2 no setup Wi-Fi
+                                 running or another eo1-setup-ap busy
 
 No extra packages: wpa_supplicant's AP mode (mode=2) on the wl18xx and networkd's DHCPServer=. eo1-netwatch
-starts it when the EO1 has no saved network, or when the saved one has not worked for minutes; the control page
-can start it too. State: /run/eo1-setup-ap.json (ssid, code, url, message) while it runs."""
+starts it when the EO1 has no saved network, or when the saved one has not worked for minutes, and runs retry
+every 5 min while no phone is on it; the control page can start it too. State: /run/eo1-setup-ap.json (ssid,
+code, url, message) while it runs. NetworkManager mode (/run/eo1-nm-on) is left while the access point runs:
+networkd hands out the addresses and does not run beside NetworkManager. stop goes back to it; try and retry
+stay on wpa_supplicant@wlan0, which has the saved network too (eo1-config writes it into both at boot)."""
 import json
 import os
 import random
@@ -27,6 +34,21 @@ DONE = "/run/eo1-setup-done.json"
 DIR = "/run/eo1-ap"
 NETFILE = "/run/systemd/network/05-eo1-setup-ap.network"
 ADDR = "192.168.4.1"
+NM_ON = "/run/eo1-nm-on"
+# wpa_supplicant's states once it has found the network (before that: DISCONNECTED, SCANNING, INACTIVE)
+JOINING = ("AUTHENTICATING", "ASSOCIATING", "ASSOCIATED", "4WAY_HANDSHAKE", "GROUP_HANDSHAKE", "COMPLETED")
+
+
+def unlink(*paths):
+    for p in paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def mac():
+    return open("/sys/class/net/%s/address" % IFACE).read().strip().replace(":", "")
 
 
 def sh(*cmd, timeout=20):
@@ -90,7 +112,7 @@ def write_json(path, data, mode=0o644):
     os.replace(tmp, path)
 
 
-def start(message=""):
+def start(message="", code=None, since=None):
     os.makedirs(DIR, mode=0o700, exist_ok=True)
     if ap_pid():
         try:
@@ -104,8 +126,7 @@ def start(message=""):
         return
     # the networks around, for the setup page (an access point cannot scan)
     nets = []
-    was_nm = os.path.exists("/run/eo1-nm-on")
-    if not was_nm:
+    if not os.path.exists(NM_ON):
         try:
             nets = wifi.scan()
         except Exception:  # noqa: BLE001
@@ -114,17 +135,15 @@ def start(message=""):
         sh("ip", "link", "set", IFACE, "up")
         nets = iw_scan()
     write_json(DIR + "/scan.json", nets, 0o600)
-    mac = open("/sys/class/net/%s/address" % IFACE).read().strip().replace(":", "")
-    ssid = "EO1-setup-" + mac[-4:].upper()
-    code = "%08d" % random.SystemRandom().randrange(10 ** 8)
-    sh("systemctl", "stop", "NetworkManager.service", "wpa_supplicant@wlan0.service")
-    if was_nm:
-        # systemd-networkd has ConditionPathExists=!/run/eo1-nm-on; clear it while AP mode uses networkd's DHCPServer
+    ssid = "EO1-setup-" + mac()[-4:].upper()
+    code = code or "%08d" % random.SystemRandom().randrange(10 ** 8)
+    if os.path.exists(NM_ON):
+        # networkd hands out the addresses and does not run beside NetworkManager (ConditionPathExists=!NM_ON),
+        # so NetworkManager mode is left while the access point runs; stop() goes back to it
         open(DIR + "/was-nm", "w").close()
-        try:
-            os.unlink("/run/eo1-nm-on")
-        except OSError:
-            pass
+        unlink(NM_ON)
+    # wpa_supplicant.service is NetworkManager's (D-Bus): it keeps wlan0 after NetworkManager stops
+    sh("systemctl", "stop", "NetworkManager.service", "wpa_supplicant.service", "wpa_supplicant@wlan0.service")
     fd = os.open(DIR + "/wpa.conf", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write("ctrl_interface=DIR=%s/ctrl\nap_scan=2\nnetwork={\n\tssid=\"%s\"\n\tmode=2\n\tfrequency=2437\n"
@@ -136,32 +155,28 @@ def start(message=""):
     sh("ip", "addr", "flush", "dev", IFACE)
     rc = sh("/sbin/wpa_supplicant", "-B", "-D", "nl80211", "-i", IFACE, "-c", DIR + "/wpa.conf", "-P", DIR + "/wpa.pid")
     if rc != 0:
-        try:
-            os.unlink(NETFILE)
-        except OSError:
-            pass
+        unlink(NETFILE)
         sys.stderr.write("eo1-setup-ap: wpa_supplicant failed (exit %d)\n" % rc)
         return
-    sh("systemctl", "start", "systemd-networkd.service")
+    sh("systemctl", "start", "systemd-networkd.service")   # eo1-netwatch stops it when it hands over to NetworkManager
     sh("networkctl", "reload")
     sh("networkctl", "reconfigure", IFACE)
     url = "http://%s:2324/setup" % ADDR
-    write_json(STATE, {"ssid": ssid, "code": code, "url": url, "message": message, "since": time.time()}, 0o644)
+    write_json(STATE, {"ssid": ssid, "code": code, "url": url, "message": message, "since": since or time.time()}, 0o644)
     poke_player()
 
 
-def stop():
+def leave_ap():
+    """The access point's wpa_supplicant, address and DHCP server go. STATE (and so the screen) stays."""
     pid = ap_pid()
     if pid:
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except OSError:
+        time.sleep(1)
+        for _ in range(20):                        # still letting go of wlan0: up to 2 s more
+            if not ap_pid():
                 break
             time.sleep(0.1)
         else:
@@ -169,56 +184,112 @@ def stop():
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-    for p in (DIR + "/wpa.pid", NETFILE, STATE):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
+    unlink(DIR + "/wpa.pid", NETFILE)
     sh("ip", "addr", "flush", "dev", IFACE)
-    if os.path.exists(DIR + "/was-nm"):
-        try:
-            os.unlink(DIR + "/was-nm")
-        except OSError:
-            pass
-        open("/run/eo1-nm-on", "w").close()
-    if os.path.exists("/run/eo1-nm-on"):
+    sh("networkctl", "reload")
+
+
+def stop():
+    leave_ap()
+    unlink(STATE)
+    if os.path.exists(DIR + "/was-nm"):            # NetworkManager mode before start(): back to it
+        unlink(DIR + "/was-nm")
+        open(NM_ON, "w").close()
         sh("systemctl", "stop", "systemd-networkd.service")
+    if os.path.exists(NM_ON):
         sh("systemctl", "start", "NetworkManager.service")
     else:
-        sh("systemctl", "start", "systemd-networkd.service")
-        sh("networkctl", "reload")
         sh("systemctl", "restart", "wpa_supplicant@wlan0.service")
         sh("networkctl", "reconfigure", IFACE)
     poke_player()
 
 
+def to_wpa():
+    """wpa_supplicant@wlan0 from now on, also after NetworkManager mode (until the next boot)."""
+    unlink(NM_ON, DIR + "/was-nm")
+    sh("systemctl", "stop", "NetworkManager.service", "wpa_supplicant.service")
+
+
 def try_network(ssid):
-    """After the setup page saved a network: leave the access point and see whether it connects."""
+    """After the setup page saved a network: leave the access point and see whether it connects. When it does
+    not, the access point comes back with the same code, so the phone joins it again by itself."""
+    try:
+        code = json.load(open(STATE)).get("code")
+    except (OSError, ValueError, AttributeError):
+        code = None
     time.sleep(3)                                  # let the setup page get its answer first
-    for flag in ("/run/eo1-nm-on", DIR + "/was-nm"):  # the saved network is now in wpa_supplicant's config
-        try:
-            os.unlink(flag)
-        except OSError:
-            pass
-    sh("systemctl", "stop", "NetworkManager.service")
+    to_wpa()                                       # the saved network is now in wpa_supplicant's config
     stop()
     for _ in range(45):
         time.sleep(1)
-        st = wifi.status() if not os.path.exists("/run/eo1-nm-on") else {}
+        st = wifi.status()
         if st.get("connected") and st.get("ip"):
             write_json(DONE, {"ssid": ssid, "ip": st["ip"], "url": "http://%s:2324/" % st["ip"], "at": time.time()}, 0o644)
             poke_player()
             return
-    start("Could not join %s - check the password and try again" % ssid)
+    start("Could not join %s - check the password and try again" % ssid, code=code)
+
+
+def wpa_state():
+    _, out, _ = wifi.wpa("status")
+    for line in out.splitlines():
+        if line.startswith("wpa_state="):
+            return line[10:].strip()
+    return ""
+
+
+def retry():
+    """The saved network may be back (a router that was off): leave the access point for a moment and try it.
+    STATE stays meanwhile, so the screen keeps the setup card. Not found within 15 s, or no address within 40 s:
+    the access point comes back with the same name, code and message (a phone that knows it joins again)."""
+    try:
+        st = json.load(open(STATE))
+    except (OSError, ValueError):
+        return 2
+    to_wpa()
+    leave_ap()
+    sh("systemctl", "restart", "wpa_supplicant@wlan0.service")
+    sh("networkctl", "reconfigure", IFACE)
+    found = False
+    for i in range(40):
+        time.sleep(1)
+        found = found or wpa_state() in JOINING
+        if not found and i >= 14:
+            break
+        s = wifi.status()
+        if s.get("connected") and s.get("ip"):
+            unlink(STATE)
+            poke_player()
+            return 0
+    start(st.get("message") or "", code=st.get("code"), since=st.get("since"))
+    return 1
+
+
+def lock(wait=True):
+    """One eo1-setup-ap at a time: the control page, the setup page and eo1-netwatch can each start one."""
+    import fcntl
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    f = open(DIR + "/lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 if __name__ == "__main__":
     a = sys.argv[1:] or ["start"]
+    held = lock(wait=a[0] != "retry")              # a retry gives way when something else is busy with the Wi-Fi
+    if not held:
+        sys.exit(2)
     if a[0] == "start":
         start(" ".join(a[1:]))
     elif a[0] == "stop":
         stop()
     elif a[0] == "try" and len(a) > 1:
         try_network(a[1])
+    elif a[0] == "retry":
+        sys.exit(retry())
     else:
         sys.exit(__doc__)

@@ -18,6 +18,7 @@ gpu=auto
 player=native
 kiosk=on
 
+# This EO1's name (letters, digits and -), shown at the top of the control page, which can change it too
 hostname=eo1
 
 # Fixed IP address (optional): ready the same second Wi-Fi connects; DHCP is used otherwise.

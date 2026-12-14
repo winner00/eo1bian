@@ -31,6 +31,22 @@ if [ -z "$TOKEN" ]; then
 		rm -f /run/eo1-token
 	fi
 fi
+# which EO1 this stick was set up on: a hash of the chip's serial number in state/frame-id. A stick that moved
+# to another EO1 still carries the first one's name, access code, Wi-Fi and gallery: the control page warns.
+rm -f /run/eo1-frame-id /run/eo1-other-frame
+SERIAL=$(tr -d '\r\n' < /sys/devices/soc0/serial_number 2>/dev/null)
+case "$SERIAL" in
+*[1-9a-fA-F]*)
+	printf '%s' "$SERIAL" | sha256sum | cut -c1-16 > /run/eo1-frame-id
+	OWNER=$(tr -d '\r\n' < "$STICK/state/frame-id" 2>/dev/null)
+	if [ -z "$OWNER" ]; then
+		eo1-stick-write --put /run/eo1-frame-id "$STICK/state/frame-id" || true
+	elif [ "$OWNER" != "$(cat /run/eo1-frame-id)" ]; then
+		touch /run/eo1-other-frame
+	fi
+	;;
+esac
+unset SERIAL OWNER
 GPU=$(get gpu); [ -n "$GPU" ] || GPU=auto
 HOST=$(get hostname)
 case "$HOST" in

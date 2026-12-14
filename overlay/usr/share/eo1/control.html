@@ -62,6 +62,14 @@
   button.ghost { background: transparent; border-color: var(--line); color: var(--dim); font-weight: 500; }
   button.update { background: var(--ok); color: #0f1d10; border-color: var(--ok); }
   .card.has-update { border-color: var(--ok); }
+  .updprog { margin-top: 4px; }
+  .updprog .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 10px 0 8px; }
+  .updprog .bar i { display: block; height: 100%; width: 35%; border-radius: 3px; background: var(--ok);
+                    animation: updslide 1.4s ease-in-out infinite; }
+  .updprog.done .bar i, .updprog.fail .bar i { width: 100%; animation: none; }
+  .updprog.fail .bar i { background: var(--accent); }
+  .updprog .big { font-weight: 600; font-size: 17px; }
+  @keyframes updslide { 0% { transform: translateX(-100%); } 100% { transform: translateX(290%); } }
   input[type=range] { width: 100%; accent-color: var(--accent); height: 32px; }
   label.line { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-weight: 600; }
   label.line .muted { font-weight: 400; }
@@ -141,7 +149,20 @@
 </head>
 <body>
 <main>
-  <header><h1>EO1</h1><span class="muted" id="clock"></span></header>
+  <header><h1 id="name">EO1</h1><span class="muted" id="clock"></span></header>
+
+  <section class="card" id="otherframe" style="display:none;border-color:var(--accent)">
+    <label class="line"><span>This stick was used on another EO1</span></label>
+    <div>It still carries that EO1's name, access code, Wi-Fi and gallery settings, so the two can get mixed up.</div>
+    <div style="font-weight:600">To set this EO1 up on its own:</div>
+    <ol style="margin:0;padding-left:22px;line-height:1.55">
+      <li>Unplug this EO1 and put the stick in a computer</li>
+      <li>Copy the <b>eo-art</b> folder somewhere safe, if it is there</li>
+      <li>Erase the stick and unpack the EO1bian ZIP onto it again</li>
+      <li>Put the stick back in this EO1 and plug in the power</li>
+    </ol>
+    <button onclick="cmd('stickHere')">Keep these settings on this EO1</button>
+  </section>
 
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button id="tab-play" role="tab" onclick="setTab('play')">Play</button>
@@ -164,10 +185,15 @@
   </section>
 
   <section class="card has-update" id="updtop" style="display:none">
-    <label class="line"><span>New EO1bian version</span><span class="muted" id="updtopver"></span></label>
-    <div class="muted">Your pictures and settings stay. If the new version does not start,
+    <label class="line"><span id="updtoptitle">New EO1bian version</span><span class="muted" id="updtopver"></span></label>
+    <div class="muted" id="updtopnote">Your pictures and settings stay. If the new version does not start,
       the EO1 goes back to this one by itself.</div>
     <button class="update" onclick="checkUpdate()" id="updtopbtn">Install</button>
+    <div class="updprog" id="updprog" style="display:none">
+      <div class="bar"><i></i></div>
+      <div class="big" id="updprogbig"></div>
+      <div class="muted" id="updprogtxt"></div>
+    </div>
   </section>
 
   <!-- PLAY TAB -->
@@ -484,6 +510,16 @@
         <div id="pairkeys" class="muted"></div>
       </div>
     </details>
+
+    <details class="card fold" id="namefold">
+      <summary><span>Name</span><span class="fold-r"><span class="muted" id="namenow"></span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div class="muted">To tell your EO1s apart: shown at the top of this page and kept after a restart.</div>
+        <input class="text-in" id="namein" placeholder="for example hall" maxlength="63" autocomplete="off"
+          autocapitalize="off" spellcheck="false" onkeydown="if (event.key === 'Enter') saveName($('namebtn'))">
+        <button id="namebtn" onclick="saveName(this)">Save</button>
+      </div>
+    </details>
   </div>
 </main>
 <div id="big" onclick="closeBig()"><img id="bigimg" alt=""><span>Tap to close</span></div>
@@ -754,6 +790,21 @@ async function saveGallery(btn) {
   } catch (e) { toast('No contact with the EO1. Is your phone on the same Wi-Fi?'); }
   if (btn) { btn.disabled = false; btn.textContent = old; }
 }
+async function saveName(btn) {
+  const v = $('namein').value.trim(), old = st.hostname;
+  if (btn.disabled) return;                  // Enter twice, or Enter while it is saving
+  if (!v) { toast('Type a name first'); return; }
+  btn.disabled = true;
+  try {
+    const j = await call('setName', {name: v}); toast(j.statustext); $('namein').value = '';
+    if (j.name && old && j.name !== old && location.hostname === old + '.local') {
+      // this page was opened by the old name, which is gone now: open it by the new one (mDNS takes a moment)
+      setTimeout(() => location.replace(location.protocol + '//' + j.name + '.local' + (location.port ? ':' + location.port : '') +
+        '/#token=' + encodeURIComponent(T)), 3000);
+    } else setTimeout(refresh, 900);
+  } catch (e) { toast(e.message); }
+  btn.disabled = false;
+}
 let imPicked = new Set();
 async function immichPost(cmd, extra, btn, busy) {
   // POST with the API key in the body: it must never be in a URL
@@ -833,7 +884,8 @@ async function loadKeys() {
 }
 async function pairRemove(i) { if (!confirm('Remove this computer?')) return; await cmd('sshRemove', {index: i}); setTimeout(loadKeys, 800); }
 async function installEmmc() {
-  if (!confirm('Install EO1bian on this EO1? It takes about 10 minutes. Keep the power and the stick in.')) return;
+  if (!confirm(st.otherFrame ? 'This stick still has another EO1\'s name, access code, Wi-Fi and gallery settings.\n\nRecommended: don\'t install yet. Go back and follow the 4 steps at the top of this page first.\n\nOK installs anyway, with those settings (about 10 minutes).'
+    : 'Install EO1bian on this EO1? It takes about 10 minutes. Keep the power and the stick in.')) return;
   try { const j = await call('installEmmc', {value: 'start', confirm: 'yes'}); toast(j.statustext); refresh(); }
   catch (e) { toast(e.message); }
 }
@@ -846,9 +898,18 @@ async function checkUpdate(quiet) {
   const b = $('updbtn');
   if (b.dataset.apply && !quiet) {
     if (!confirm('Install ' + b.dataset.apply + '? The EO1 restarts, and goes back to this version by itself if the new one does not work.')) return;
-    b.disabled = $('updtopbtn').disabled = true; toast('Downloading…');
-    try { const j = await call('update', {value: 'apply'}); toast(j.statustext); $('updnote').textContent = j.statustext; }
-    catch (e) { toast(e.message); b.disabled = $('updtopbtn').disabled = false; }
+    const to = b.dataset.apply, from = st.version || '';
+    b.disabled = $('updtopbtn').disabled = true;
+    updShow('', 'Downloading ' + to + '…', 'The EO1 fetches the update and checks its signature.');
+    try {
+      await call('update', {value: 'apply'});
+    } catch (e) {
+      updShow('fail', 'The update did not start', e.message);
+      b.disabled = $('updtopbtn').disabled = false; $('updtopbtn').style.display = '';
+      return;
+    }
+    try { localStorage.setItem('eo1upd', JSON.stringify({to, from, t: Date.now()})); } catch (e) {}
+    updWatch(to, from, Date.now());
     return;
   }
   if (quiet) {
@@ -875,6 +936,62 @@ async function checkUpdate(quiet) {
   } catch (e) { if (!quiet) $('updnote').textContent = e.message; }
   b.disabled = false;
 }
+// the update's progress, in the green card at the top (also after the page was reloaded)
+function updShow(state, big, txt) {
+  const c = $('updtop'), p = $('updprog');
+  c.style.display = ''; p.style.display = ''; $('updtopbtn').style.display = state === 'fail' ? '' : 'none';
+  p.className = 'updprog' + (state ? ' ' + state : '');
+  c.classList.toggle('has-update', state !== 'fail');
+  $('updprogbig').textContent = big; $('updprogtxt').textContent = txt;
+  $('updnote').textContent = big + (txt ? ' - ' + txt : '');
+}
+async function updPing() {
+  // status with a short time limit: while the EO1 restarts, a request can hang instead of failing
+  const ac = new AbortController(), h = setTimeout(() => ac.abort(), 4000);
+  try {
+    const r = await fetch('/?' + new URLSearchParams({cmd: 'status', token: T}), {signal: ac.signal});
+    return r.ok ? await r.json() : null;
+  } catch (e) { return null; } finally { clearTimeout(h); }
+}
+async function updWatch(to, from, t0) {
+  let gone = false;
+  $('updtopver').textContent = (from ? from + ' → ' : '') + to;
+  updShow('', 'Installing ' + to + '…', 'The EO1 restarts now. This takes about 2 minutes - keep the power in.');
+  for (;;) {
+    await new Promise(r => setTimeout(r, 4000));
+    const s = await updPing(), min = (Date.now() - t0) / 60000;
+    if (!s) {
+      gone = true;
+      updShow('', 'Restarting with ' + to + '…', 'About 2 minutes - keep the power in. This page follows along by itself.');
+    } else if (s.version === to && s.trial) {
+      // the new version runs, but eo1-trial keeps it only once there is a network and a picture (2-4 minutes)
+      updShow('', 'Checking ' + to + '…', 'It is running. The EO1 keeps it once Wi-Fi and a picture are there, in about 2 minutes.');
+    } else if (s.version === to) {
+      try { localStorage.removeItem('eo1upd'); } catch (e) {}
+      st = s; try { render(); } catch (e) {}
+      updShow('done', 'Done: EO1bian ' + to + ' is installed', 'Your pictures and settings stayed.');
+      $('updtoptitle').textContent = 'EO1bian updated'; $('updtopnote').style.display = 'none';
+      $('updbtn').textContent = 'Check for updates'; $('updbtn').classList.remove('update');
+      $('updcard').classList.remove('has-update'); $('tab-system').classList.remove('has-dot'); delete $('updbtn').dataset.apply; $('updbtn').disabled = false;
+      return;
+    } else if (gone && s.version) {
+      try { localStorage.removeItem('eo1upd'); } catch (e) {}
+      updShow('fail', 'The new version did not start', 'The EO1 went back to ' + s.version + ' by itself. You can try again.');
+      $('updtopbtn').disabled = $('updbtn').disabled = false;
+      return;
+    }
+    if (min > 12) {         // restart, the trial (up to ~4 min) and, when it fails, the restart back
+      try { localStorage.removeItem('eo1upd'); } catch (e) {}
+      updShow('fail', 'No answer from the EO1 for 12 minutes', 'Check that it has power and Wi-Fi, then open this page again.');
+      $('updtopbtn').disabled = $('updbtn').disabled = false;
+      return;
+    }
+  }
+}
+try {
+  const u = JSON.parse(localStorage.getItem('eo1upd') || 'null');
+  if (u && Date.now() - u.t < 12 * 60000) updWatch(u.to, u.from, u.t); else localStorage.removeItem('eo1upd');
+} catch (e) {}
 function auto(on) { cmd('autoBrightness', {value: on ? 'on' : 'off'}); }
 function autoRange() { cmd('autoBrightness', {min: $('amin').value, max: $('amax').value, offset: $('aoff').value}); }
 function saveSchedule(enable) {
@@ -1250,6 +1367,11 @@ function render() {
     $('hiddenlist').innerHTML = hid.map(h => `<label class="line"><span>${esc(h.title || h.id)}</span><button style="min-height:40px;padding:8px 12px;font-weight:500" onclick='unhide(${esc(JSON.stringify(h.id))})'>Show again</button></label>`).join('');
   }
   $('ver').textContent = st.version || '';
+  // the EO1's name at the top and as the page title (the default label when it is added to a home screen)
+  const nm = st.hostname && st.hostname !== 'eo1' ? st.hostname : 'EO1';
+  $('name').textContent = nm; document.title = nm;
+  document.querySelector('meta[name="apple-mobile-web-app-title"]').content = nm;
+  $('namenow').textContent = st.hostname || '';
   showRemote(st.remote);
   showAlbums(st);
   showLive(st.liveRemote);
@@ -1262,6 +1384,7 @@ function render() {
   if (!$('imurl').value && document.activeElement !== $('imurl')) $('imurl').value = im.url || '';
   if (!$('ghrepo').value && document.activeElement !== $('ghrepo')) $('ghrepo').value = st.githubRepo || '';
   const inst = st.install;
+  $('otherframe').style.display = st.otherFrame && !inst ? '' : 'none';
   const canInstall = st.installPossible !== undefined ? st.installPossible : st.fromStick;
   $('installcard').style.display = canInstall || inst ? '' : 'none';
   $('instbtn').disabled = !!(inst && (!inst.done || !inst.error));
@@ -1346,7 +1469,7 @@ function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {ho
 // the phone knows the time even without internet: the frame takes it if it has none
 call('setTime', {value: Date.now(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone || ''}).catch(() => {});
 refresh(false, true); tick();
-setTimeout(() => checkUpdate(true), 3000);   // a new version shows at the top, in green
+setTimeout(() => { if ($('updprog').style.display === 'none') checkUpdate(true); }, 3000);   // a new version shows at the top, in green
 setInterval(tick, 10000);
 setInterval(() => { if (!document.hidden) refresh(); }, 6000);
 </script>

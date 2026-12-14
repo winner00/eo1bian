@@ -19,8 +19,10 @@ import shlex
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -481,6 +483,66 @@ def put_secret(value, dst):
             pass
     if rc != 0:
         raise RuntimeError("could not save it: " + err.strip()[:120])
+
+
+def clean_name(s):
+    """A name typed on the phone, as a hostname: a-z, 0-9 and - (Kök -> kok, Living room -> living-room), at
+    most 63 characters; "" when nothing usable is left."""
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:63].rstrip("-")
+
+
+def eo1txt_with(data, key, value):
+    """eo1.txt (bytes) with KEY=value: the first KEY= line, the one eo1-config reads, replaced, or one added at
+    the end. Everything else stays byte for byte as the owner wrote it, line endings too (CRLF after Notepad)."""
+    line = re.compile(rb"^[ \t]*" + re.escape(key.encode()) + rb"[ \t]*=[^\r\n]*", re.M)
+    new = ("%s=%s" % (key, value)).encode()
+    if line.search(data):
+        return line.sub(lambda m: new, data, count=1)
+    nl = b"\r\n" if b"\r\n" in data else b"\n"
+    if data and not data.endswith(b"\n"):
+        data += nl
+    return data + new + nl
+
+
+NAME_LOCK = threading.Lock()   # one rename at a time (a double tap, two phones): eo1.txt is read, then replaced
+
+
+def set_name(name):
+    """The EO1's name (from clean_name): hostname= in eo1.txt on the boot partition, which eo1-config applies at
+    every boot, and right away the hostname, /etc/hosts and mDNS (NAME.local). An error text, or "" when done."""
+    with NAME_LOCK:
+        if name == socket.gethostname():
+            return ""
+        if not os.path.ismount(STICK):
+            return "The boot partition is not mounted, so the name would not stay"
+        try:
+            with open(STICK + "/eo1.txt", "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            data = b""
+        except OSError as e:
+            return "Could not read eo1.txt: %s" % e
+        fd, tmp = tempfile.mkstemp(prefix="eo1-eo1txt-", dir="/run")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(eo1txt_with(data, "hostname", name))
+            rc, _, err = sh(["eo1-stick-write", "--put", tmp, STICK + "/eo1.txt"], timeout=60)
+        finally:
+            os.unlink(tmp)
+        if rc != 0:
+            return "Could not write eo1.txt: %s" % (err or "").strip()[-120:]
+        return apply_name(name)
+
+
+def apply_name(name):
+    """The new name at once, as eo1-config sets it at boot."""
+    with open("/etc/hostname", "w") as f:
+        f.write(name + "\n")
+    sh(["hostname", name])
+    sh(["sed", "-i", "s/^127\\.0\\.1\\.1.*/127.0.1.1\\t%s/" % name, "/etc/hosts"])
+    sh(["systemctl", "try-restart", "avahi-daemon.service"])   # it reads the hostname when it starts
+    return ""
 
 
 IMMICH_URL = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?")
@@ -1743,6 +1805,7 @@ class H(BaseHTTPRequestHandler):
                 "uptime": round(float(open("/proc/uptime").read().split()[0])), "temp": cpu_temp(),
                 "setupAp": os.path.exists("/run/eo1-setup-ap.json"), "storage": gallery_space(),
                 "fromStick": "eo1root=" not in open("/proc/cmdline").read(),
+                "otherFrame": "eo1root=" not in open("/proc/cmdline").read() and os.path.exists("/run/eo1-other-frame"),
                 "installPossible": (
                     "eo1root=" not in open("/proc/cmdline").read()
                     and emmc_installable()
@@ -1750,6 +1813,7 @@ class H(BaseHTTPRequestHandler):
                     and conf().get("hide_install", "").lower() not in ("1", "true", "yes", "on")
                 ),
                 "install": read_install(),
+                "trial": os.path.exists(STICK + "/trial/pending"),   # an update is still on trial (eo1-trial)
                 "hostname": socket.gethostname(),
             }
             if unchanged:
@@ -2091,6 +2155,27 @@ class H(BaseHTTPRequestHandler):
                 set_brightness(STATE["brightness"] or 255)
             return self.reply(200, "Automatic brightness %s (%s curve, %s lux now)" % (
                 "on" if AUTO["on"] else "off", AUTO["curve"], AUTO["lux"]))
+        if cmd == "stickHere":                   # the owner keeps a stick that came from another EO1: it belongs here now
+            if not os.path.exists("/run/eo1-frame-id"):
+                return self.reply(409, "This EO1 has no serial number to remember")
+            rc, _, err = sh(["eo1-stick-write", "--put", "/run/eo1-frame-id", STICK + "/state/frame-id"], timeout=60)
+            if rc != 0:
+                return self.reply(500, "Could not write to the USB stick: %s" % (err or "").strip()[-120:])
+            try:
+                os.remove("/run/eo1-other-frame")
+            except OSError:
+                pass
+            return self.reply(200, "OK, this stick now belongs to this EO1")
+        if cmd == "setName":                     # to tell several EO1s apart, without taking the stick out
+            name = clean_name(q.get("name", ""))
+            if not name:
+                return self.reply(400, "Use letters and digits, for example hall")
+            if name == socket.gethostname():
+                return self.reply(200, "It is already called %s" % name)
+            err = set_name(name)
+            if err:
+                return self.reply(500, err)
+            return self.reply(200, "Now called %s" % name, {"name": name})
         if cmd == "installEmmc":
             # value=check: can EO1bian be installed here (running from the stick)?
             # value=hide|show: hide or restore the install card on the control page

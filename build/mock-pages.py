@@ -46,6 +46,7 @@ STATUS = {
                                                                  "ip": "192.168.1.50"},
     "ntp": True, "version": "v1.0.0", "uptime": 93600, "temp": 47.5, "setupAp": False,
     "storage": {"totalMB": 487, "freeMB": 301}, "remote": json.loads(os.environ.get("EO1_REMOTE", '{"state": "off"}')), "fromStick": False, "install": None, "status": "OK", "statustext": "status",
+    "hostname": os.environ.get("EO1_HOSTNAME", "eo1"),
 }
 STICK = bool(os.environ.get("EO1_STICK"))
 CMDS = {"windows": "irm eo1.local/4821|iex", "mac": "curl -s eo1.local/4821|sh", "linux": "curl -s eo1.local/4821|sh",
@@ -101,6 +102,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(jpeg(art(240, 427, int(q.get("id", "1")))), "image/jpeg")
         if cmd == "setupScan":
             return self.send({"networks": NETS, "status": "OK", "statustext": "Scan"})
+        if cmd == "setName":      # the demo keeps the new name until it is restarted
+            STATUS["hostname"] = "-".join(q.get("name", "").lower().split()) or STATUS["hostname"]
+            return self.send({"status": "OK", "statustext": "Now called %s" % STATUS["hostname"], "name": STATUS["hostname"]})
         return self.send({"status": "OK", "statustext": "OK (demo)"})
 
 

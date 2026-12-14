@@ -385,7 +385,8 @@ networks, WPA3-only networks, or networks that need a web login. If your router 
 roaming (802.11r), turn on the WPA2/WPA3 "transition" mode or switch off 802.11r if the EO1 cannot join.
 
 If the saved network stops working for several minutes (new router, new password), the EO1 opens its setup Wi-Fi
-and shows the QR codes again, so you can fix it from your phone.
+and shows the QR codes again, so you can fix it from your phone. While no phone is on the setup Wi-Fi, the EO1 tries
+the saved network again every 5 minutes, so it goes back by itself when a router that was turned off comes back.
 
 ## Updates
 
@@ -423,9 +424,11 @@ serial console, that is the place to start.
 
 ## Several EO1s
 
-Give each frame its own name with `hostname=` in `eo1.txt` (for example `eo1-hall`), so each has its own
-control page. Controlling several frames from one page, with synced playlists, is not built yet: we only have one
-EO1 to test with. Contributions are very welcome.
+Give each EO1 its own name, on its control page (**Name**, for example `hall`) or with `hostname=` in `eo1.txt`.
+The name is shown at the top of the control page, it is the label your phone suggests when you add the page to the
+home screen, and each EO1 answers at its own `NAME.local` (a computer connected for SSH before a rename still looks
+for the old name: connect it again). Controlling several frames from one page, with synced
+playlists, is not built yet: we only have one EO1 to test with. Contributions are very welcome.
 
 ## SSH (for tinkerers)
 
