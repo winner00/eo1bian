@@ -1752,6 +1752,27 @@ function openBig() {
 function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); bigTimer = null; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeBig(); closeUploadModal(); } });
 function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
+// Same-origin cookie + PWA service worker for Android "Share -> EO1" Web Share Target
+try { document.cookie = 'eo1_token=' + encodeURIComponent(T) + '; Path=/; SameSite=Lax; Max-Age=31536000'; } catch (e) {}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').then(reg => {
+    const sw = reg.active || reg.waiting || reg.installing;
+    if (sw) sw.postMessage({type: 'set-token', token: T});
+    navigator.serviceWorker.ready.then(r => { if (r.active) r.active.postMessage({type: 'set-token', token: T}); }).catch(() => {});
+  }).catch(() => {});
+}
+(function handleShareReturn() {
+  const sp = new URLSearchParams(location.search);
+  const n = sp.get('shared'), err = sp.get('shareErr');
+  if (!n && !err) return;
+  if (n) {
+    setTab('photos');
+    toast(`Added ${n} ${Number(n) === 1 ? 'item' : 'items'} from Share`);
+  } else if (err) {
+    toast(err);
+  }
+  history.replaceState(null, '', location.pathname + location.hash);
+})();
 // the phone knows the time even without internet: the frame takes it if it has none
 call('setTime', {value: Date.now(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone || ''}).catch(() => {});
 refresh(false, true); tick();

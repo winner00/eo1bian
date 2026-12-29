@@ -41,7 +41,9 @@
   button:disabled { opacity: .45; }
   label.line { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .switch { display: flex; gap: 8px; }
-  .switch button { flex: 1; min-height: 44px; padding: 10px; font-weight: 500; }
+  .switch button { flex: 1; min-height: 44px; padding: 10px 6px; font-weight: 500; font-size: 14px; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row2 button { min-height: 44px; padding: 10px 8px; font-weight: 500; font-size: 14px; }
   input[type=range] { width: 100%; accent-color: var(--accent); height: 32px; }
   .text-in { width: 100%; background: #2a231e; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 12px; font: inherit; }
   .times { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 15px; }
@@ -117,6 +119,7 @@
       <button id="liveScreen" onclick="liveSend({c: liveSt.screenOn ? 'screenOff' : 'screenOn'})">Screen off</button>
       <button onclick="liveSend({c: 'next'})">Next &#9654;</button>
     </div>
+    <button id="livePin" onclick="liveSend({c: 'pin', v: !liveSt.pinned})">Hold this picture</button>
     <label class="line"><span>Brightness</span><span class="muted" id="liveBrv"></span></label>
     <input type="range" id="liveBr" min="1" max="100" oninput="$('liveBrv').textContent = this.value + ' %'" onchange="liveSend({c: 'brightness', v: +this.value})">
     <div class="switch">
@@ -151,8 +154,40 @@
     <div class="switch">
       <button id="liveEdge-blur" onclick="liveSend({c: 'edges', v: 'blur'})">Blur</button>
       <button id="liveEdge-mat" onclick="liveSend({c: 'edges', v: 'mat'})">Mat</button>
+      <button id="liveEdge-paper" onclick="liveSend({c: 'edges', v: 'paper'})">Paper</button>
       <button id="liveEdge-black" onclick="liveSend({c: 'edges', v: 'black'})">Black</button>
+      <button id="liveEdge-fill" onclick="liveSend({c: 'edges', v: 'fill'})">Fill</button>
     </div>
+    <details style="border-top:1px solid var(--line);padding-top:10px">
+      <summary style="cursor:pointer;font-weight:600;list-style:none">More display controls ▸</summary>
+      <div style="display:grid;gap:10px;margin-top:10px">
+        <label class="line"><span>Orientation</span></label>
+        <div class="row2">
+          <button id="liveRot-90" onclick="liveSend({c: 'rotate', v: 90})">Portrait</button>
+          <button id="liveRot-270" onclick="liveSend({c: 'rotate', v: 270})">Portrait ↻</button>
+          <button id="liveRot-0" onclick="liveSend({c: 'rotate', v: 0})">Landscape</button>
+          <button id="liveRot-180" onclick="liveSend({c: 'rotate', v: 180})">Landscape ↻</button>
+        </div>
+        <label class="line"><span>Cross-fade</span></label>
+        <div class="switch">
+          <button id="liveTr-0" onclick="liveSend({c: 'transition', v: 0})">Instant</button>
+          <button id="liveTr-08" onclick="liveSend({c: 'transition', v: 0.8})">Fast</button>
+          <button id="liveTr-15" onclick="liveSend({c: 'transition', v: 1.5})">Smooth</button>
+          <button id="liveTr-3" onclick="liveSend({c: 'transition', v: 3})">Gallery</button>
+        </div>
+        <label class="line"><span>Dark room sleep</span></label>
+        <div class="switch">
+          <button id="liveDarkOff" onclick="liveSend({c: 'darkSleep', v: false})">Off</button>
+          <button id="liveDarkOn" onclick="liveSend({c: 'darkSleep', v: true})">On</button>
+        </div>
+        <label class="line"><span>Night Shift</span></label>
+        <div class="switch">
+          <button id="liveNs-off" onclick="liveSend({c: 'nightShift', v: 'off'})">Off</button>
+          <button id="liveNs-schedule" onclick="liveSend({c: 'nightShift', v: 'schedule'})">Schedule</button>
+          <button id="liveNs-auto" onclick="liveSend({c: 'nightShift', v: 'auto'})">Auto (dim)</button>
+        </div>
+      </div>
+    </details>
   </section>
 
   <!-- sign in: the gallery repository and a fine-grained token, kept only in this browser -->
@@ -463,12 +498,22 @@ function liveShow(st) {
     setTimeout(() => { if (liveSt.id === id && !thumbGet(id) && liveAsked !== id) { liveAsked = id; liveSend({c: 'thumb'}, true); } }, 5000);
   }
   $('liveScreen').textContent = st.screenOn === false ? 'Screen on' : 'Screen off';
+  $('livePin').textContent = st.pinned ? 'Paused (tap to resume)' : 'Hold this picture';
+  $('livePin').classList.toggle('primary', !!st.pinned);
   if (st.albums) liveAlbums(st);
   if (document.activeElement !== $('liveInterval') && st.interval !== undefined)
     $('liveInterval').value = st.interval < 0 ? 'keep' : String(st.interval || 0);
   $('liveShufOn').classList.toggle('on', st.shuffle !== false); $('liveShufOff').classList.toggle('on', st.shuffle === false);
   $('liveTitlesOn').classList.toggle('on', !!st.titles); $('liveTitlesOff').classList.toggle('on', !st.titles);
-  for (const e of ['blur', 'mat', 'black']) $('liveEdge-' + e).classList.toggle('on', (st.edges || 'blur') === e);
+  for (const e of ['blur', 'mat', 'paper', 'black', 'fill']) $('liveEdge-' + e).classList.toggle('on', (st.edges || 'blur') === e);
+  const rot = st.rotate == null ? 90 : Number(st.rotate);
+  for (const r of [90, 270, 0, 180]) $('liveRot-' + r).classList.toggle('on', rot === r);
+  const tr = st.transition == null ? 3 : Number(st.transition);
+  for (const [id, v] of [['liveTr-0', 0], ['liveTr-08', 0.8], ['liveTr-15', 1.5], ['liveTr-3', 3]])
+    $(id).classList.toggle('on', Math.abs(tr - v) < 0.05);
+  $('liveDarkOn').classList.toggle('on', !!st.darkSleep); $('liveDarkOff').classList.toggle('on', !st.darkSleep);
+  const nsm = st.nightShift || 'off';
+  for (const m of ['off', 'schedule', 'auto']) $('liveNs-' + m).classList.toggle('on', nsm === m);
   document.querySelectorAll('#liveSheet button').forEach(b => b.classList.toggle('on', b.dataset.id === st.id));
   $('liveAutoOn').classList.toggle('on', !!st.auto); $('liveAutoOff').classList.toggle('on', !st.auto);
   if (document.activeElement !== $('liveBr') && sliding !== $('liveBr') && st.brightness) {

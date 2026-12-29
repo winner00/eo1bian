@@ -48,7 +48,8 @@ def remote_page():
         pass
     return REMOTE_PAGE
 COMMANDS = ("watch", "next", "prev", "screenOn", "screenOff", "brightness", "auto", "thumb", "albums",
-            "interval", "shuffle", "titles", "edges", "show", "sheet")
+            "interval", "shuffle", "titles", "edges", "show", "sheet",
+            "rotate", "pin", "transition", "darkSleep", "nightShift")
 ID_RE = re.compile(r"^local-[A-Za-z0-9_-]{1,64}$")
 SENT_MAX = 2000                                  # picture ids whose small picture the phones already got
 PLAYER = "/run/eo1-player.json"                  # what the player shows (written by it at every switch)
@@ -295,9 +296,41 @@ def run_command(api, cmd):
     elif c == "titles":
         result = api("titles", value="on" if cmd.get("v") is True else "off")
     elif c == "edges":
-        if cmd.get("v") not in ("blur", "mat", "black"):
-            return "edges: blur, mat or black"
+        if cmd.get("v") not in ("blur", "mat", "paper", "black", "fill"):
+            return "edges: blur, mat, paper, black or fill"
         result = api("titles", edges=cmd["v"])
+    elif c == "rotate":
+        v = cmd.get("v")
+        if isinstance(v, bool) or v not in (0, 90, 180, 270):
+            return "rotate: 0, 90, 180 or 270"
+        result = api("rotate", value=str(v))
+    elif c == "pin":
+        result = api("pin", value="on" if cmd.get("v") is True else "off")
+    elif c == "transition":
+        v = cmd.get("v")
+        if v == "auto":
+            result = api("transition", value="auto")
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= float(v) <= 5:
+            result = api("transition", value=str(round(float(v), 2)))
+        else:
+            return "transition: 0-5 seconds or auto"
+    elif c == "darkSleep":
+        result = api("darkSleep", enabled="on" if cmd.get("v") is True else "off")
+    elif c == "nightShift":
+        v = cmd.get("v")
+        if isinstance(v, str) and v in ("off", "schedule", "auto"):
+            result = api("nightShift", mode=v)
+        elif isinstance(v, dict):
+            kw = {}
+            if v.get("mode") in ("off", "schedule", "auto"):
+                kw["mode"] = v["mode"]
+            if v.get("strength") in ("gentle", "warm", "candle"):
+                kw["strength"] = v["strength"]
+            if not kw:
+                return "nightShift: off, schedule or auto"
+            result = api("nightShift", **kw)
+        else:
+            return "nightShift: off, schedule or auto"
     elif c == "show":                             # one picture now, from the picture browser
         if not isinstance(cmd.get("v"), str) or not ID_RE.match(cmd["v"]):
             return "show: a picture id"
@@ -411,6 +444,8 @@ def file_thumb(showing, width=200):
     path = url[7:]
     if path.endswith(".n2.eo1.mp4"):              # a gallery video: its poster
         path = path.replace("/vid/", "/img/")[:-len(".n2.eo1.mp4")] + ".poster.jpg"
+    elif path.endswith(".mp4"):                   # an uploaded video: its poster JPEG
+        path = path[:-4] + ".jpg"
     if not path.lower().endswith((".jpg", ".jpeg", ".png")) or not os.path.exists(path):
         return None
     with Image.open(path) as src:
@@ -452,9 +487,12 @@ def status_loop(c, api, shot, stop):
                                 "source": a.get("source")} for a in (st.get("albums") or [])][:50]
                 albums_on = st.get("albumsOn") or []
                 albums_sig = json.dumps([albums_list, albums_on], separators=(",", ":"))
+                ds_on = bool((st.get("darkSleep") or {}).get("enabled")) if isinstance(st.get("darkSleep"), dict) else None
+                ns_mode = (st.get("nightShift") or {}).get("mode") if isinstance(st.get("nightShift"), dict) else None
                 sig = json.dumps([showing.get("id"), showing.get("title"), st.get("screenOn"), st.get("wanted"),
                                   st.get("auto"), albums_sig,
-                                  st.get("interval"), st.get("shuffle"), st.get("titles"), st.get("edges")],
+                                  st.get("interval"), st.get("shuffle"), st.get("titles"), st.get("edges"),
+                                  st.get("rotate"), st.get("pinned"), st.get("transition"), ds_on, ns_mode],
                                  separators=(",", ":"))
                 pid = str(showing.get("id") or "")
                 with _lock:
@@ -471,6 +509,16 @@ def status_loop(c, api, shot, stop):
                             "auto": st.get("auto"),
                             "albumsOn": albums_on, "interval": st.get("interval"),
                             "shuffle": st.get("shuffle"), "titles": st.get("titles"), "edges": st.get("edges")}
+                    if st.get("rotate") is not None:
+                        info["rotate"] = st.get("rotate")
+                    if st.get("pinned") is not None:
+                        info["pinned"] = bool(st.get("pinned"))
+                    if st.get("transition") is not None:
+                        info["transition"] = st.get("transition")
+                    if ds_on is not None:
+                        info["darkSleep"] = ds_on
+                    if ns_mode is not None:
+                        info["nightShift"] = ns_mode
                     first_info = dict(info, albums=albums_list) if albums_sig != last_albums_sig else info
                     need_thumb = bool(pid and (force_thumb or not already_sent) and st.get("screenOn") is not False)
                     fast_thumb = None

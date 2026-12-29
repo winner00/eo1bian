@@ -533,6 +533,7 @@ SETUP_PAGE = "/usr/share/eo1/setup.html"         # Wi-Fi setup from a phone on t
 PC_PAGE = "/usr/share/eo1/pc.html"               # "connect a computer": open eo1.local, type the 4-digit code
 PAGE_FILES = {                                   # the control page as an app on the phone's home screen
     "/manifest.webmanifest": ("/usr/share/eo1/manifest.webmanifest", "application/manifest+json"),
+    "/sw.js": ("/usr/share/eo1/sw.js", "application/javascript; charset=utf-8"),
     "/icon.svg": ("/usr/share/eo1/icon.svg", "image/svg+xml"),
     "/icon.png": ("/usr/share/eo1/icon.png", "image/png"),
 }
@@ -2013,6 +2014,47 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, "Saved: " + e["title"], {"upload": e})
             except Exception as ex:  # noqa - not a picture, storage missing
                 return self.reply(400, "Could not save the picture: %s" % ex)
+        if u.path == "/share":                    # Android PWA Web Share Target (Share -> EO1)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+            c = conf()
+            if not 0 < n <= 60_000_000:
+                return self.reply(413, "share too large (60 MB max)")
+            body = self.rfile.read(n)
+            ctype = self.headers.get("Content-Type", "")
+            fields, files = _parse_multipart(ctype, body)
+            tok = q.get("token") or fields.get("token") or self.headers.get("X-EO1-Token") or ""
+            if not tok:
+                raw_cookie = self.headers.get("Cookie", "")
+                for part in raw_cookie.split(";"):
+                    if "=" in part:
+                        ck, cv = part.strip().split("=", 1)
+                        if ck == "eo1_token":
+                            tok = urllib.parse.unquote(cv)
+                            break
+            if c.get("token") and not hmac.compare_digest(tok, c["token"]):
+                return self.reply(403, "Invalid token")
+            saved = []
+            alb = _clean_text(fields.get("album", ""), 60)
+            title_hint = _clean_text(fields.get("title", ""), 80)
+            for idx, (_, fname, _, fdata) in enumerate(files):
+                if not fdata:
+                    continue
+                try:
+                    e = save_upload(fdata, fname or ("shared-%d.jpg" % (idx + 1)),
+                                    album=alb, title=title_hint if len(files) == 1 else "")
+                    saved.append(e)
+                except Exception:  # noqa: BLE001 - skip unsupported files in multi-share
+                    pass
+            if not saved:
+                return self.reply(400, "No supported pictures in share")
+            end_welcome()
+            if "application/json" in (self.headers.get("Accept") or "").lower():
+                return self.reply(200, "Added %d" % len(saved), {"count": len(saved), "uploads": saved})
+            self.send_response(303)
+            self.send_header("Location", "/?shared=%d" % len(saved))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if n >= 65536:
             self.close_connection = True
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"), keep_blank_values=True) if 0 < n < 65536 else {}
@@ -2052,8 +2094,9 @@ class H(BaseHTTPRequestHandler):
                 pass
         if u.path in PAGE_FILES:
             path, ctype = PAGE_FILES[u.path]
+            cache = "no-cache" if u.path == "/sw.js" else "public, max-age=604800, immutable"
             try:
-                return self._reply_static(path, ctype, "public, max-age=604800, immutable")
+                return self._reply_static(path, ctype, cache)
             except OSError:
                 return self.reply(404, "Not found")
         if u.path.startswith("/fonts/preview/"):  # tiny subsetted fonts for control.html's 3 font-picker buttons
