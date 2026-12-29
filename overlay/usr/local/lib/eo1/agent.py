@@ -341,16 +341,28 @@ def _in_schedule_off():
         return False
 
 
+LUX_FILE = "/run/eo1-lux"
+
+
 def auto_thread():
     """Every half second: lux -> target level + dark-room auto-sleep; backlight ramps one step per 55 ms."""
     sensor, target, cur = None, None, None
     last_sched_check = 0.0
+    last_lux_written = None
     sched_off = False
     while True:
         try:
             if sensor is None:
                 sensor = LightSensor()
             AUTO["lux"] = round(sensor.lux(), 1)
+            if last_lux_written is None or abs(AUTO["lux"] - last_lux_written) >= 0.5:
+                try:
+                    with open(LUX_FILE + ".tmp", "w") as lf:
+                        lf.write(str(AUTO["lux"]))
+                    os.replace(LUX_FILE + ".tmp", LUX_FILE)
+                    last_lux_written = AUTO["lux"]
+                except OSError:
+                    pass
         except OSError:
             if sensor:
                 sensor.close()
@@ -409,6 +421,110 @@ def auto_thread():
                 AUTO["level"] = cur
             time.sleep(0.055)
         time.sleep(max(0.0, end - time.monotonic()))
+
+
+# ------------------------------------------------------------------ optional local weather (Open-Meteo, cached in RAM)
+WEATHER_FILE = "/run/eo1-weather.json"
+WEATHER_NOW = threading.Event()
+WEATHER_TTL = 1800                               # refresh at most every 30 min (~180 B gzipped)
+_WMO_LABELS = {
+    0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Cloudy",
+    45: "Fog", 48: "Fog",
+    51: "Drizzle", 53: "Drizzle", 55: "Drizzle", 56: "Freezing drizzle", 57: "Freezing drizzle",
+    61: "Rain", 63: "Rain", 65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain",
+    71: "Snow", 73: "Snow", 75: "Heavy snow", 77: "Snow",
+    80: "Showers", 81: "Showers", 82: "Heavy showers",
+    85: "Snow showers", 86: "Snow showers",
+    95: "Storm", 96: "Storm", 99: "Storm",
+}
+
+
+def _http_get_json(url, timeout=8):
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "eo1bian/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
+
+
+def read_weather_cache():
+    try:
+        return json.load(open(WEATHER_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def fetch_weather(lat, lon, unit="f"):
+    """Fetch current temp + WMO condition from Open-Meteo and cache to /run/eo1-weather.json."""
+    u = "celsius" if str(unit).lower().startswith("c") else "fahrenheit"
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        + urllib.parse.urlencode({
+            "latitude": "%.4f" % float(lat),
+            "longitude": "%.4f" % float(lon),
+            "current": "temperature_2m,weather_code",
+            "temperature_unit": u,
+        })
+    )
+    data = _http_get_json(url, timeout=8)
+    cur = data.get("current") or {}
+    temp = cur.get("temperature_2m")
+    code = int(cur.get("weather_code") or 0)
+    if temp is None:
+        raise RuntimeError("no weather data returned")
+    t_round = int(round(float(temp)))
+    label = _WMO_LABELS.get(code, "")
+    deg = "°C" if u == "celsius" else "°"
+    text = ("%d%s %s" % (t_round, deg, label)).strip()
+    out = {"temp": t_round, "unit": "c" if u == "celsius" else "f", "code": code,
+           "label": label, "text": text, "at": int(time.time())}
+    try:
+        with open(WEATHER_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(out, f)
+        os.replace(WEATHER_FILE + ".tmp", WEATHER_FILE)
+    except OSError:
+        pass
+    return out
+
+
+def weather_search(query):
+    """Look up city coordinates via Open-Meteo Geocoding API (free, no key)."""
+    q = _clean_text(query, 80)
+    if len(q) < 2:
+        return []
+    url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode(
+        {"name": q, "count": 5, "language": "en", "format": "json"}
+    )
+    data = _http_get_json(url, timeout=8)
+    out = []
+    for r in data.get("results") or []:
+        if "latitude" not in r or "longitude" not in r:
+            continue
+        parts = [p for p in (r.get("name"), r.get("admin1"), r.get("country_code")) if p]
+        out.append({
+            "place": ", ".join(parts)[:80],
+            "lat": round(float(r["latitude"]), 4),
+            "lon": round(float(r["longitude"]), 4),
+        })
+    return out
+
+
+def weather_thread():
+    """Refresh /run/eo1-weather.json every 30 min when corner-clock weather is enabled."""
+    while True:
+        try:
+            wx = load_settings().get("weather") or {}
+            if wx.get("enabled") and wx.get("lat") is not None and wx.get("lon") is not None:
+                cur = read_weather_cache() or {}
+                age = time.time() - float(cur.get("at") or 0)
+                if age >= WEATHER_TTL or cur.get("unit") != wx.get("unit", "f"):
+                    fetch_weather(wx["lat"], wx["lon"], wx.get("unit", "f"))
+                    player_local_cmd("refresh")
+        except Exception:  # noqa: BLE001 - offline or transient API failure
+            pass
+        WEATHER_NOW.wait(60)
+        WEATHER_NOW.clear()
 
 
 # ------------------------------------------------------------------ the frame's own control page and uploads
@@ -2067,6 +2183,10 @@ class H(BaseHTTPRequestHandler):
                 "titleStyle": settings.get("titleStyle", "caption"),
                 "clock": settings.get("clock", "off"),
                 "clock24h": bool(settings.get("clock24h")),
+                "clockDate": bool(settings.get("clockDate")),
+                "nightShift": settings.get("nightShift") or {"mode": "off", "strength": "warm", "start": "20:00", "end": "07:00", "lux": 25},
+                "weather": dict(settings.get("weather") or {"enabled": False, "unit": "f", "place": ""},
+                                current=read_weather_cache()),
                 "edges": settings.get("edges", "blur"),
                 "rotate": effective_rotate(c),
                 "pinned": bool(settings.get("pinned")),
@@ -2322,11 +2442,83 @@ class H(BaseHTTPRequestHandler):
                     cur["clock"] = q["clock"]
                 elif "clock24h" in q:
                     cur["clock24h"] = q["clock24h"].lower() in ("on", "1", "true", "yes", "24")
+                elif "clockDate" in q:
+                    cur["clockDate"] = q["clockDate"].lower() in ("on", "1", "true", "yes")
                 else:
                     cur["titles"] = q.get("value", "on").lower() in ("on", "1", "true", "yes")
                 save_settings(cur)
             player_local_cmd("refresh")           # redraw the picture on screen immediately
             return self.reply(200, "Display updated")
+        if cmd == "nightShift":                  # evening warm color shift (off, schedule, or auto on dim lux)
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                ns = dict(cur.get("nightShift") or {"mode": "off", "strength": "warm", "start": "20:00", "end": "07:00", "lux": 25})
+                if "mode" in q:
+                    m = q["mode"].strip().lower()
+                    if m not in ("off", "schedule", "auto"):
+                        return self.reply(400, "mode: off, schedule or auto")
+                    ns["mode"] = m
+                if "strength" in q:
+                    s = q["strength"].strip().lower()
+                    if s not in ("gentle", "warm", "candle"):
+                        return self.reply(400, "strength: gentle, warm or candle")
+                    ns["strength"] = s
+                for key in ("start", "end"):
+                    if key in q and q[key]:
+                        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", q[key]):
+                            return self.reply(400, key + ": HH:MM")
+                        ns[key] = q[key]
+                if q.get("lux") not in (None, ""):
+                    try:
+                        ns["lux"] = max(2, min(200, int(round(float(q["lux"])))))
+                    except ValueError:
+                        return self.reply(400, "lux must be a number")
+                cur["nightShift"] = ns
+                save_settings(cur)
+            player_local_cmd("refresh")
+            lbl = {"off": "Night Shift off", "schedule": "Night Shift scheduled (%s–%s)" % (ns["start"], ns["end"]),
+                   "auto": "Night Shift auto (≤ %d lx)" % ns["lux"]}[ns["mode"]]
+            return self.reply(200, lbl, {"nightShift": ns})
+        if cmd == "weatherSearch":               # look up city lat/lon for optional corner-clock weather
+            try:
+                results = weather_search(q.get("q", ""))
+                return self.reply(200, "ok", {"results": results})
+            except Exception as ex:  # noqa: BLE001
+                return self.reply(502, "Could not search locations: %s" % ex)
+        if cmd == "weather":                     # configure optional Open-Meteo local weather on corner clock
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                wx = dict(cur.get("weather") or {"enabled": False, "unit": "f", "place": ""})
+                if "enabled" in q:
+                    wx["enabled"] = q["enabled"].lower() in ("on", "1", "true", "yes")
+                if "unit" in q:
+                    u = q["unit"].strip().lower()
+                    if u not in ("f", "c"):
+                        return self.reply(400, "unit: f or c")
+                    wx["unit"] = u
+                if "place" in q:
+                    wx["place"] = _clean_text(q["place"], 80)
+                if q.get("lat") not in (None, "") and q.get("lon") not in (None, ""):
+                    try:
+                        lat, lon = float(q["lat"]), float(q["lon"])
+                        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                            raise ValueError
+                        wx["lat"], wx["lon"] = round(lat, 4), round(lon, 4)
+                    except ValueError:
+                        return self.reply(400, "invalid lat/lon")
+                cur["weather"] = wx
+                save_settings(cur)
+            fetched = None
+            if wx.get("enabled") and wx.get("lat") is not None and wx.get("lon") is not None:
+                try:
+                    fetched = fetch_weather(wx["lat"], wx["lon"], wx.get("unit", "f"))
+                except Exception:  # noqa: BLE001 - background thread retries later
+                    WEATHER_NOW.set()
+            else:
+                WEATHER_NOW.set()
+            player_local_cmd("refresh")
+            msg = ("Weather: " + fetched["text"]) if fetched else ("Weather on" if wx.get("enabled") else "Weather off")
+            return self.reply(200, msg, {"weather": dict(wx, current=fetched or read_weather_cache())})
         if cmd in ("hide", "unhide"):
             # hide an item of the frame's own slideshow (GitHub gallery, server copy, uploads) without deleting it
             # anywhere: kept on the frame, works offline. id = the player's item id ("local-..."), or the
@@ -3134,6 +3326,7 @@ def main():
     threading.Thread(target=clock_thread, daemon=True).start()
     threading.Thread(target=auto_thread, daemon=True).start()
     threading.Thread(target=schedule_thread, daemon=True).start()
+    threading.Thread(target=weather_thread, daemon=True).start()
     threading.Thread(target=welcome_upload_thread, daemon=True).start()
     # the live remote: started a little later, once this agent answers on its own port
     threading.Timer(5, ntfyremote.start, args=(local_api, lambda w: panel_shot(w, 70, True, conf()))).start()

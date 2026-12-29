@@ -351,9 +351,31 @@
           <button id="clock-top-right" onclick="cmd('titles', {clock: 'top-right'})">Top right</button>
           <button id="clock-bottom-right" onclick="cmd('titles', {clock: 'bottom-right'})">Bottom right</button>
         </div>
-        <div class="switch" id="clock24row" style="display:none">
-          <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
-          <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
+        <div id="clockopts" style="display:none;gap:8px">
+          <div class="switch" id="clock24row">
+            <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
+            <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
+          </div>
+          <div class="switch">
+            <button id="cdate-off" onclick="cmd('titles', {clockDate: 'off'})">Time only</button>
+            <button id="cdate-on" onclick="cmd('titles', {clockDate: 'on'})">Show date</button>
+          </div>
+          <div class="switch">
+            <button id="cwx-off" onclick="toggleWeather(false)">No weather</button>
+            <button id="cwx-on" onclick="toggleWeather(true)">Local weather</button>
+          </div>
+          <div id="cwxopts" style="display:none;gap:8px">
+            <div class="muted" id="wxnow">Set your city for a small cached temperature next to the clock.</div>
+            <div style="display:flex;gap:8px">
+              <input class="text-in" id="wxq" placeholder="City, e.g. Seattle" autocomplete="off" onkeydown="if (event.key === 'Enter') searchWeather()">
+              <button id="wxfind" style="min-height:44px;padding:8px 14px" onclick="searchWeather()">Find</button>
+            </div>
+            <div id="wxresults" style="display:grid;gap:6px"></div>
+            <div class="switch">
+              <button id="wxu-f" onclick="setWeatherUnit('f')">°F</button>
+              <button id="wxu-c" onclick="setWeatherUnit('c')">°C</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -415,6 +437,30 @@
             </select>
           </div>
           <div class="muted">Sleeps when the room stays dark; wakes automatically when lights turn back on.</div>
+        </div>
+      </div>
+      <div class="sep">
+        <label class="line"><span>Night Shift</span><span class="muted" id="nsnote">evening warm tint</span></label>
+        <div class="switch">
+          <button id="ns-off" onclick="saveNightShift('off')">Off</button>
+          <button id="ns-schedule" onclick="saveNightShift('schedule')">Schedule</button>
+          <button id="ns-auto" onclick="saveNightShift('auto')">Auto (dim)</button>
+        </div>
+        <div id="nsopts" style="display:none;gap:8px">
+          <div class="switch">
+            <button id="nss-gentle" onclick="saveNightShift(null, 'gentle')">Gentle</button>
+            <button id="nss-warm" onclick="saveNightShift(null, 'warm')">Warm</button>
+            <button id="nss-candle" onclick="saveNightShift(null, 'candle')">Candle</button>
+          </div>
+          <div class="times" id="nssched" style="display:none">Warm from <input type="time" id="nsstart" value="20:00" onchange="saveNightShift()"> to <input type="time" id="nsend" value="07:00" onchange="saveNightShift()"></div>
+          <div id="nsauto" style="display:none">
+            <select id="nslux" onchange="saveNightShift()">
+              <option value="10">Starts below 10 lx (very dim)</option>
+              <option value="25">Starts below 25 lx (evening lamp)</option>
+              <option value="50">Starts below 50 lx (cozy indoor)</option>
+              <option value="100">Starts below 100 lx (overcast)</option>
+            </select>
+          </div>
         </div>
       </div>
     </section>
@@ -1026,6 +1072,48 @@ function saveDarkSleep(enable) {
   cmd('darkSleep', p);
 }
 function togglePin() { cmd('pin', {value: 'toggle'}); }
+function saveNightShift(mode, strength) {
+  const ns = st.nightShift || {};
+  const p = {
+    mode: mode || ns.mode || 'off',
+    strength: strength || ns.strength || 'warm',
+    start: $('nsstart').value || '20:00',
+    end: $('nsend').value || '07:00',
+    lux: $('nslux').value || '25',
+  };
+  cmd('nightShift', p);
+}
+function toggleWeather(enable) {
+  cmd('weather', {enabled: enable ? 'on' : 'off'});
+}
+function setWeatherUnit(unit) {
+  cmd('weather', {unit});
+}
+async function searchWeather() {
+  const q = ($('wxq').value || '').trim();
+  if (q.length < 2) { toast('Type a city name'); return; }
+  const btn = $('wxfind'); btn.disabled = true;
+  $('wxresults').innerHTML = '<div class="muted">Searching…</div>';
+  try {
+    const j = await call('weatherSearch', {q});
+    const list = j.results || [];
+    if (!list.length) {
+      $('wxresults').innerHTML = '<div class="muted">No matching places found</div>';
+    } else {
+      $('wxresults').innerHTML = list.map(r =>
+        `<button style="text-align:left;font-weight:500" onclick='pickWeather(${esc(JSON.stringify(r))})'>${esc(r.place)}</button>`
+      ).join('');
+    }
+  } catch (e) {
+    $('wxresults').innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+  }
+  btn.disabled = false;
+}
+async function pickWeather(loc) {
+  $('wxresults').innerHTML = '';
+  $('wxq').value = '';
+  await cmd('weather', {enabled: 'on', place: loc.place, lat: String(loc.lat), lon: String(loc.lon)});
+}
 
 let editing = false;   // a time field or slider in use: do not overwrite it with the status
 document.addEventListener('focusin', e => { if (e.target.matches('input, select')) editing = true; });
@@ -1522,8 +1610,30 @@ function render() {
   for (const s2 of ['caption', 'placard']) $('style-' + s2).classList.toggle('on', (st.titleStyle || 'caption') === s2);
   const clk = st.clock || 'off';
   for (const c2 of ['off', 'top-right', 'bottom-right']) $('clock-' + c2).classList.toggle('on', clk === c2);
-  $('clock24row').style.display = clk === 'off' ? 'none' : '';
+  $('clockopts').style.display = clk === 'off' ? 'none' : 'grid';
   $('c24-on').classList.toggle('on', !!st.clock24h); $('c24-off').classList.toggle('on', !st.clock24h);
+  $('cdate-on').classList.toggle('on', !!st.clockDate); $('cdate-off').classList.toggle('on', !st.clockDate);
+  const wx = st.weather || {};
+  $('cwx-on').classList.toggle('on', !!wx.enabled); $('cwx-off').classList.toggle('on', !wx.enabled);
+  $('cwxopts').style.display = wx.enabled ? 'grid' : 'none';
+  $('wxu-f').classList.toggle('on', (wx.unit || 'f') !== 'c'); $('wxu-c').classList.toggle('on', wx.unit === 'c');
+  $('wxnow').textContent = wx.place
+    ? (wx.current && wx.current.text ? `${wx.place} · ${wx.current.text}` : `${wx.place} (fetching…)`)
+    : 'Search your city below to show local temperature next to the clock.';
+  const ns = st.nightShift || {mode: 'off', strength: 'warm', start: '20:00', end: '07:00', lux: 25};
+  const nsm = ns.mode || 'off';
+  for (const m2 of ['off', 'schedule', 'auto']) $('ns-' + m2).classList.toggle('on', nsm === m2);
+  $('nsopts').style.display = nsm === 'off' ? 'none' : 'grid';
+  $('nssched').style.display = nsm === 'schedule' ? 'flex' : 'none';
+  $('nsauto').style.display = nsm === 'auto' ? '' : 'none';
+  for (const s3 of ['gentle', 'warm', 'candle']) $('nss-' + s3).classList.toggle('on', (ns.strength || 'warm') === s3);
+  $('nsnote').textContent = nsm === 'schedule' ? `${ns.start || '20:00'}–${ns.end || '07:00'}`
+    : nsm === 'auto' ? `below ${ns.lux || 25} lx` : 'evening warm tint';
+  if (!editing) {
+    if (ns.start) $('nsstart').value = ns.start;
+    if (ns.end) $('nsend').value = ns.end;
+    if (ns.lux != null) $('nslux').value = String(ns.lux);
+  }
   const rot = st.rotate == null ? 90 : Number(st.rotate);
   const land = rot === 0 || rot === 180;
   document.body.classList.toggle('landscape', land);

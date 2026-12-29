@@ -267,8 +267,95 @@ def placard(im, title, subtitle="", font_path=FONT):
     return out
 
 
-def draw_clock(im, pos="top-right", fmt24=False, font_path=FONT, now=None):
-    """Minimal translucent corner clock (top-right or bottom-right) with soft shadow for legibility over bright art."""
+LUX_FILE = "/run/eo1-lux"
+WEATHER_FILE = "/run/eo1-weather.json"
+_WARM_LUT_CACHE = {}
+
+
+def apply_warmth(im, amount):
+    """Apply a fast LUT-based evening warm color shift (Night Shift). amount in [0..1] (0 = unchanged)."""
+    amt = max(0.0, min(1.0, float(amount or 0.0)))
+    if amt < 0.02:
+        return im
+    q = round(amt, 2)
+    lut = _WARM_LUT_CACHE.get(q)
+    if lut is None:
+        rg, rb = 1.0 - 0.19 * q, 1.0 - 0.42 * q
+        lut = (list(range(256))
+               + [int(round(i * rg)) for i in range(256)]
+               + [int(round(i * rb)) for i in range(256)])
+        _WARM_LUT_CACHE[q] = lut
+    return im.convert("RGB").point(lut)
+
+
+def _hm_minutes(s, default):
+    try:
+        h, m = str(s).split(":", 1)
+        hh, mm = int(h), int(m)
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh * 60 + mm
+    except (ValueError, AttributeError):
+        pass
+    return default
+
+
+def _in_hm_window(now_min, start_s, end_s):
+    a, b = _hm_minutes(start_s, 20 * 60), _hm_minutes(end_s, 7 * 60)
+    if a == b:
+        return False
+    return (a <= now_min < b) if a < b else (now_min >= a or now_min < b)
+
+
+def read_lux():
+    try:
+        return float(open(LUX_FILE).read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def night_shift_amount(ds, now=None, lux=None):
+    """Compute effective Night Shift warmth in [0..1] from settings.json, current time, and/or ambient lux."""
+    ns = ds.get("nightShift") if isinstance(ds, dict) else None
+    if not isinstance(ns, dict):
+        return 0.0
+    mode = ns.get("mode", "off")
+    if mode not in ("schedule", "auto"):
+        return 0.0
+    peak = {"gentle": 0.42, "warm": 0.72, "candle": 1.0}.get(ns.get("strength", "warm"), 0.72)
+    if mode == "schedule":
+        lt = now if now is not None else time.localtime()
+        return peak if _in_hm_window(lt.tm_hour * 60 + lt.tm_min, ns.get("start", "20:00"), ns.get("end", "07:00")) else 0.0
+    lx = lux if lux is not None else read_lux()
+    if lx is None:
+        return 0.0
+    thresh = max(2.0, min(200.0, float(ns.get("lux", 25))))
+    if lx >= thresh:
+        return 0.0
+    low = thresh * 0.25
+    frac = 1.0 if lx <= low else (thresh - lx) / max(1.0, thresh - low)
+    # quantize to 0.25 steps so minor ambient sensor noise does not trigger continuous redraws
+    q = round(frac * 4) / 4.0
+    return round(peak * q, 2)
+
+
+def read_weather_text(ds, now=None):
+    """Return short cached weather string (e.g. '54° Clear') if enabled and fresh (< 4 h), else ''."""
+    wx = ds.get("weather") if isinstance(ds, dict) else None
+    if not isinstance(wx, dict) or not wx.get("enabled"):
+        return ""
+    try:
+        d = json.load(open(WEATHER_FILE, encoding="utf-8"))
+        ts = float(d.get("at") or 0)
+        cur = now if now is not None else time.time()
+        if ts and cur - ts <= 4 * 3600:
+            return str(d.get("text") or "").strip()[:32]
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def draw_clock(im, pos="top-right", fmt24=False, font_path=FONT, now=None, show_date=False, weather_text=""):
+    """Minimal translucent corner clock (top-right or bottom-right) with optional date and local weather line."""
     if pos not in ("top-right", "bottom-right"):
         return im
     from PIL import ImageDraw, ImageFilter, ImageFont
@@ -280,26 +367,45 @@ def draw_clock(im, pos="top-right", fmt24=False, font_path=FONT, now=None):
     else:
         hr = lt.tm_hour % 12 or 12
         text = "%d:%02d" % (hr, lt.tm_min)
+    sub_parts = []
+    if show_date:
+        sub_parts.append(time.strftime("%a, %b %d", lt).replace(" 0", " "))
+    if weather_text:
+        sub_parts.append(weather_text.strip())
+    sub = " · ".join(sub_parts)
     size = max(28, short // 24)                              # ~45 px in both portrait and landscape
+    sub_size = max(16, short // 52)                          # ~21 px crisp sub-line
     try:
         font = ImageFont.truetype(font_path, size)
+        sfont = ImageFont.truetype(font_path, sub_size) if sub else None
     except OSError:
         return im
     tw = int(font.getlength(text))
+    sw = int(sfont.getlength(sub)) if sfont else 0
+    bw = max(tw, sw)
+    gap = max(8, size // 5) if sfont else 0
+    total_h = size + (gap + sub_size if sfont else 0)
     margin_x = max(36, short // 22)
     margin_y = max(38, short // 24)
     pad = max(14, size // 3)
-    rw, rh = tw + 2 * pad, size + 2 * pad + 8
-    rx = max(0, w - margin_x - tw - pad)
-    ry = margin_y - pad if pos == "top-right" else max(0, h - margin_y - size - pad - 4)
+    rw, rh = bw + 2 * pad, total_h + 2 * pad + 8
+    rx = max(0, w - margin_x - bw - pad)
+    ry = margin_y - pad if pos == "top-right" else max(0, h - margin_y - total_h - pad - 4)
     rx2, ry2 = min(w, rx + rw), min(h, ry + rh)
     region = im.crop((rx, ry, rx2, ry2)).convert("RGBA")
     glow = Image.new("RGBA", region.size, (0, 0, 0, 0))
-    tx, ty = pad, pad + size
-    ImageDraw.Draw(glow).text((tx, ty), text, font=font, fill=(0, 0, 0, 175), anchor="ls")
+    tx, ty = pad + (bw - tw), pad + size
+    gd = ImageDraw.Draw(glow)
+    gd.text((tx, ty), text, font=font, fill=(0, 0, 0, 175), anchor="ls")
+    if sfont:
+        sx, sy = pad + (bw - sw), pad + size + gap + sub_size
+        gd.text((sx, sy), sub, font=sfont, fill=(0, 0, 0, 175), anchor="ls")
     glow = glow.filter(ImageFilter.GaussianBlur(max(4, size // 8)))
     region.alpha_composite(glow, (0, 0))
-    ImageDraw.Draw(region).text((tx, ty), text, font=font, fill=(255, 255, 255, 215), anchor="ls")
+    rd = ImageDraw.Draw(region)
+    rd.text((tx, ty), text, font=font, fill=(255, 255, 255, 215), anchor="ls")
+    if sfont:
+        rd.text((sx, sy), sub, font=sfont, fill=(242, 236, 228, 195), anchor="ls")
     out = im.copy()
     out.paste(region.convert("RGB"), (rx, ry))
     return out
@@ -752,9 +858,10 @@ class Panel:
         return (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
 
     def to_panel(self, im, title=None, font=FONT, edges="black", subtitle="", title_style="caption",
-                 clock="off", clock24h=False, clock_font=None, focal=(0.5, 0.5)):
-        """A picture as the viewer sees it (framed per edges, optional title/placard and corner clock) -> raw
-        panel frame orientation."""
+                 clock="off", clock24h=False, clock_font=None, focal=(0.5, 0.5),
+                 clock_date=False, weather_text="", warmth=0.0):
+        """A picture as the viewer sees it (framed per edges, optional title/placard, corner clock/date/weather,
+        and Night Shift warm tint) -> raw panel frame orientation."""
         r = self.effective_rotate()
         view = (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
         im = fill(im.convert("RGB"), view, edges, focal=focal)
@@ -764,7 +871,9 @@ class Panel:
             else:
                 im = caption(im, title, font)
         if clock in ("top-right", "bottom-right"):
-            im = draw_clock(im, clock, clock24h, clock_font or font)
+            im = draw_clock(im, clock, clock24h, clock_font or font, show_date=clock_date, weather_text=weather_text)
+        if warmth:
+            im = apply_warmth(im, warmth)
         return im.rotate((360 - r) % 360, expand=True) if r else im
 
     def _raw(self, im):
@@ -1136,8 +1245,10 @@ class Player:
                 if alb and alb != PHONE_ALBUM:
                     subtitle = alb
         font_key = ds.get("font")
+        weather_text = read_weather_text(ds)
+        warmth = night_shift_amount(ds)
         tfont = title_font(font_key, (title or "") + subtitle)
-        cfont = title_font(font_key, "0123456789:")
+        cfont = title_font(font_key, "0123456789:,- " + weather_text)
         return self.panel.to_panel(
             src,
             title=title,
@@ -1149,6 +1260,9 @@ class Player:
             clock24h=bool(ds.get("clock24h")),
             clock_font=cfont,
             focal=focal,
+            clock_date=bool(ds.get("clockDate")),
+            weather_text=weather_text,
+            warmth=warmth,
         )
 
     def video_file(self, url, keep_current=True):
@@ -1204,10 +1318,13 @@ class Player:
         rot = self.panel.effective_rotate()
         base_key = "%s|%s|%s" % (item.get("id"), item.get("url"), native)
         clk_pos = ds.get("clock", "off")
+        warmth = 0.0 if is_video else night_shift_amount(ds)
         if not is_video and clk_pos in ("top-right", "bottom-right"):
-            key = "%s|r:%d|clk:%s" % (base_key, rot, time.strftime("%H:%M"))
+            wx = read_weather_text(ds)
+            dstr = time.strftime("%Y-%m-%d") if ds.get("clockDate") else ""
+            key = "%s|r:%d|clk:%s|d:%s|w:%s|ns:%.2f" % (base_key, rot, time.strftime("%H:%M"), dstr, wx, warmth)
         else:
-            key = "%s|r:%d" % (base_key, rot)
+            key = "%s|r:%d|ns:%.2f" % (base_key, rot, warmth)
         if key == self.key:
             return
         # Same artwork redrawn only because the clock ticked, rotation changed, or display settings refreshed
