@@ -87,21 +87,38 @@ def display_settings():
         return {}
 
 
-def fill(im, view, edges="blur"):
+def fill(im, view, edges="blur", focal=(0.5, 0.5)):
     """Fit a picture into the panel and handle aspect-ratio mismatch:
-      - "fill"  = cover / smart center crop (fills the entire screen with no bars)
+      - "fill"  = cover / focal-point crop (fills the entire screen with no bars)
       - "blur"  = contain + enlarged blurred/dimmed backdrop
       - "mat"   = contain + dark passe-partout mat in the picture's own colour
+      - "paper" = contain + classic warm gallery-white museum paper mat with subtle bevel
       - "black" = contain + plain black bars
     A picture that already fills the panel is only scaled. Cheap on the A9: the blur is done on a tiny copy."""
     from PIL import ImageEnhance, ImageFilter, ImageStat
     w, h = view
     if edges == "fill":
-        return ImageOps.fit(im, view, method=Image.LANCZOS, centering=(0.5, 0.5))
+        try:
+            fx = max(0.0, min(1.0, float(focal[0])))
+            fy = max(0.0, min(1.0, float(focal[1])))
+        except (TypeError, ValueError, IndexError):
+            fx, fy = 0.5, 0.5
+        return ImageOps.fit(im, view, method=Image.LANCZOS, centering=(fx, fy))
     s = min(w / im.width, h / im.height)
     fw, fh = max(1, round(im.width * s)), max(1, round(im.height * s))
-    if edges == "black" or (w - fw <= 4 and h - fh <= 4):
+    if edges == "black" or (edges != "paper" and w - fw <= 4 and h - fh <= 4):
         return ImageOps.pad(im, view, color=(0, 0, 0), method=Image.BICUBIC)
+    if edges == "paper":
+        paper = (242, 237, 228)                                       # warm archival museum mat board
+        m = 0.84                                                      # generous ~8 % gallery border
+        pic = im.resize((max(1, round(fw * m)), max(1, round(fh * m))), Image.LANCZOS, reducing_gap=3.0)
+        out = Image.new("RGB", view, paper)
+        x, y = (w - pic.width) // 2, (h - pic.height) // 2
+        # subtle 2-step bevel shadow around the mat opening
+        out.paste(Image.new("RGB", (pic.width + 8, pic.height + 8), (210, 203, 192)), (x - 4, y - 4))
+        out.paste(Image.new("RGB", (pic.width + 2, pic.height + 2), (146, 139, 130)), (x - 1, y - 1))
+        out.paste(pic, (x, y))
+        return out
     if edges == "mat":
         mean = ImageStat.Stat(im.resize((32, 32))).mean
         color = tuple(int(c * 0.22 + 14) for c in mean[:3])          # the picture's colour, very dark
@@ -326,15 +343,22 @@ class Gallery:
             except (OSError, ValueError):
                 pass
             self.items = d.get("items", [])
-            # pictures from the phone join the slideshow (absolute paths: they live outside the gallery copy)
+            # pictures (and short videos) from the phone join the slideshow (absolute paths: outside the gallery copy)
             try:
                 for e in json.load(open(upath, encoding="utf-8")):
-                    self.items.append({"id": "up-" + e["id"], "type": "image", "title": e.get("title"),
-                                       "artist": e.get("artist") or "",
-                                       "album": e.get("album") or PHONE_ALBUM,
-                                       "fit": e.get("fit") or "auto",
-                                       "duration": d.get("settings", {}).get("image_duration", 60),
-                                       "file": os.path.join(UPLOADS, e["id"] + ".jpg")})
+                    is_vid = e.get("type") == "video" and os.path.exists(os.path.join(UPLOADS, e["id"] + ".mp4"))
+                    it = {"id": "up-" + e["id"], "type": "video" if is_vid else "image",
+                          "title": e.get("title"),
+                          "artist": e.get("artist") or "",
+                          "date": e.get("date") or "",
+                          "album": e.get("album") or PHONE_ALBUM,
+                          "fit": e.get("fit") or "auto",
+                          "focal": e.get("focal"),
+                          "duration": d.get("settings", {}).get("video_duration" if is_vid else "image_duration", 60),
+                          "file": os.path.join(UPLOADS, e["id"] + (".mp4" if is_vid else ".jpg"))}
+                    if is_vid and os.path.exists(os.path.join(UPLOADS, e["id"] + ".jpg")):
+                        it["poster"] = os.path.join(UPLOADS, e["id"] + ".jpg")
+                    self.items.append(it)
             except (OSError, ValueError, KeyError):
                 pass
             self.settings = d.get("settings", {})
@@ -426,8 +450,9 @@ class Gallery:
             self.started = now
         f = lambda rel: "file://" + (rel if rel.startswith("/") else os.path.join(self.dir, rel))
         item = {"id": "local-" + cur["id"], "type": cur["type"], "title": cur.get("title"),
-                "artist": cur.get("artist") or "", "album": cur.get("album") or "",
-                "fit": cur.get("fit") or "auto", "url": f(cur["file"])}
+                "artist": cur.get("artist") or "", "date": cur.get("date") or "",
+                "album": cur.get("album") or "",
+                "fit": cur.get("fit") or "auto", "focal": cur.get("focal"), "url": f(cur["file"])}
         if cur["type"] == "video":
             item["native"] = {"url": f(cur["file"]), "rotate": 90}
             item["poster"] = f(cur["poster"]) if cur.get("poster") else None
@@ -727,12 +752,12 @@ class Panel:
         return (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
 
     def to_panel(self, im, title=None, font=FONT, edges="black", subtitle="", title_style="caption",
-                 clock="off", clock24h=False, clock_font=None):
+                 clock="off", clock24h=False, clock_font=None, focal=(0.5, 0.5)):
         """A picture as the viewer sees it (framed per edges, optional title/placard and corner clock) -> raw
         panel frame orientation."""
         r = self.effective_rotate()
         view = (PANEL_H, PANEL_W) if r in (90, 270) else (PANEL_W, PANEL_H)
-        im = fill(im.convert("RGB"), view, edges)
+        im = fill(im.convert("RGB"), view, edges, focal=focal)
         if title:
             if title_style == "placard":
                 im = placard(im, title, subtitle, font)
@@ -839,9 +864,9 @@ class Panel:
 
 
 def resolve_edges(ds, item=None):
-    """Resolve effective framing mode ("fill", "blur", "mat", "black") from global settings + per-item fit."""
+    """Resolve effective framing mode ("fill", "blur", "mat", "paper", "black") from global settings + per-item fit."""
     global_edges = ds.get("edges", "blur")
-    if global_edges not in ("blur", "mat", "black", "fill"):
+    if global_edges not in ("blur", "mat", "paper", "black", "fill"):
         global_edges = "blur"
     fit = "auto"
     if item:
@@ -853,6 +878,23 @@ def resolve_edges(ds, item=None):
     if fit == "contain":
         return global_edges if global_edges != "fill" else "blur"
     return global_edges
+
+
+def resolve_focal(ds, item=None):
+    """Resolve per-item normalized focal point (fx, fy) in [0..1] for Fill cropping."""
+    raw = None
+    if item:
+        raw = item.get("focal")
+        if raw is None:
+            raw = (ds.get("itemFocal") or {}).get(item.get("id", ""))
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            fx = max(0.0, min(1.0, float(raw[0])))
+            fy = max(0.0, min(1.0, float(raw[1])))
+            return (fx, fy)
+        except (TypeError, ValueError):
+            pass
+    return (0.5, 0.5)
 
 
 class Player:
@@ -1075,6 +1117,7 @@ class Player:
     def image(self, data, title=None, item=None):
         ds = display_settings()
         edges = resolve_edges(ds, item)
+        focal = resolve_focal(ds, item)
         src = Image.open(io.BytesIO(data))
         src.draft("RGB", (PANEL_W, PANEL_W))   # keep up to 1920px in both portrait and landscape (and Fill crop)
         src = ImageOps.exif_transpose(src) or src
@@ -1082,7 +1125,12 @@ class Player:
             title = None
         subtitle = ""
         if title and item:
-            subtitle = (item.get("artist") or "").strip()
+            artist = (item.get("artist") or "").strip()
+            date = (item.get("date") or "").strip()
+            if artist and date and date not in artist:
+                subtitle = "%s · %s" % (artist, date)
+            else:
+                subtitle = artist or date
             if not subtitle:
                 alb = (item.get("album") or "").strip()
                 if alb and alb != PHONE_ALBUM:
@@ -1100,6 +1148,7 @@ class Player:
             clock=ds.get("clock", "off"),
             clock24h=bool(ds.get("clock24h")),
             clock_font=cfont,
+            focal=focal,
         )
 
     def video_file(self, url, keep_current=True):

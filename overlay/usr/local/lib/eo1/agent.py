@@ -641,23 +641,231 @@ def _clean_fit(v):
     return v if v in ("auto", "contain", "cover") else "auto"
 
 
-def save_upload(data, name, album="", artist="", fit="auto", title=""):
-    """A picture from the phone -> sized cleanly for both Fit and Fill (up to 2560x1920), stored on the
-    gallery partition. Returns the new entry."""
+def _clean_focal(fx, fy):
+    """Parse normalized focal point (fx, fy) in [0..1]. Returns [fx, fy] or None if invalid/center."""
+    try:
+        x = round(max(0.0, min(1.0, float(fx))), 3)
+        y = round(max(0.0, min(1.0, float(fy))), 3)
+    except (TypeError, ValueError):
+        return None
+    if abs(x - 0.5) < 0.002 and abs(y - 0.5) < 0.002:
+        return None
+    return [x, y]
+
+
+_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_exif_date(raw):
+    """Convert EXIF timestamp ('YYYY:MM:DD HH:MM:SS' or 'YYYY-MM-DD...') to short 'Mon YYYY'."""
+    m = re.match(r"\s*(\d{4})[:\-](\d{2})[:\-](\d{2})", str(raw or ""))
+    if not m:
+        return ""
+    yr, mo = int(m.group(1)), int(m.group(2))
+    if not (1970 <= yr <= 2100 and 1 <= mo <= 12):
+        return ""
+    return "%s %d" % (_MONTHS[mo], yr)
+
+
+def _extract_exif_date(im):
+    """Read capture date from Pillow image EXIF (DateTimeOriginal / DateTimeDigitized / DateTime)."""
+    try:
+        exif = im.getexif()
+        if not exif:
+            return ""
+        # Check ExifIFD (0x8769) first for DateTimeOriginal (36867) / DateTimeDigitized (36868)
+        sub = exif.get_ifd(0x8769) if hasattr(exif, "get_ifd") else {}
+        for tag in (36867, 36868):
+            val = sub.get(tag) if isinstance(sub, dict) else None
+            if val:
+                d = _format_exif_date(val)
+                if d:
+                    return d
+        for tag in (36867, 36868, 306):
+            val = exif.get(tag)
+            if val:
+                d = _format_exif_date(val)
+                if d:
+                    return d
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _mp4_info(data):
+    """Lightweight pure-Python MP4 inspector: returns {'valid': bool, 'h264': bool, 'width': int, 'height': int}."""
+    info = {"valid": False, "h264": False, "width": 0, "height": 0}
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 16 or data[4:8] != b"ftyp":
+        return info
+    info["valid"] = True
+    # Check for H.264 sample entry (avc1/avc3/avcC) and extract visual dimensions from tkhd/avc1
+    info["h264"] = (b"avc1" in data or b"avc3" in data or b"avcC" in data)
+    # Parse video sample entry (avc1/avc3) width & height (at offset +32/+34 inside sample entry box)
+    for tag in (b"avc1", b"avc3"):
+        idx = data.find(tag)
+        if idx >= 4 and idx + 36 <= len(data):
+            w = int.from_bytes(data[idx + 28:idx + 30], "big")
+            h = int.from_bytes(data[idx + 30:idx + 32], "big")
+            if 16 <= w <= 8192 and 16 <= h <= 8192:
+                info["width"], info["height"] = w, h
+                break
+    return info
+
+
+def _extract_motion_mp4(data):
+    """Extract appended MP4 video bytes from a Pixel Motion Photo / MicroVideo JPEG, or None."""
+    if not isinstance(data, (bytes, bytearray)) or not data.startswith(b"\xff\xd8"):
+        return None
+    # Pixel Motion Photos append an MP4 starting with a 4-byte size + b'ftyp' after the JPEG EOI
+    pos = data.find(b"ftyp", 32)
+    while pos != -1:
+        start = pos - 4
+        if start > 64:
+            box_sz = int.from_bytes(data[start:pos], "big")
+            if 16 <= box_sz <= 128 and start + box_sz <= len(data):
+                return bytes(data[start:])
+        pos = data.find(b"ftyp", pos + 4)
+    return None
+
+
+def _parse_multipart(content_type, body):
+    """Parse multipart/form-data without deprecated cgi module. Returns (fields_dict, files_list[(field, filename, ctype, data)])."""
+    from email.parser import BytesParser
+    from email.policy import default as email_default
+    fields = {}
+    files = []
+    if not content_type or "multipart/form-data" not in content_type.lower():
+        return fields, files
+    header = ("Content-Type: %s\r\nMIME-Version: 1.0\r\n\r\n" % content_type).encode("latin-1", "replace")
+    msg = BytesParser(policy=email_default).parsebytes(header + body)
+    if not msg.is_multipart():
+        return fields, files
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        fname = part.get_filename()
+        payload = part.get_payload(decode=True) or b""
+        if fname is not None:
+            files.append((name, fname, part.get_content_type() or "application/octet-stream", payload))
+        else:
+            fields[name] = payload.decode("utf-8", "replace")
+    return fields, files
+
+
+def _write_atomic(path, data):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _save_poster_jpeg(poster_bytes, dst_path):
+    """Save a poster image (from uploaded poster bytes or a dark fallback card) as full-quality JPEG."""
+    from PIL import Image, ImageOps
+    im = None
+    if poster_bytes:
+        try:
+            im = Image.open(io.BytesIO(poster_bytes))
+            im = ImageOps.exif_transpose(im) or im
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGB", im.size, (0, 0, 0))
+                bg.paste(im, mask=im.getchannel("A"))
+                im = bg
+            im = im.convert("RGB")
+            w, h = im.size
+            s = min(2560 / max(w, h), 1920 / min(w, h))
+            if s < 1:
+                im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
+        except Exception:  # noqa: BLE001
+            im = None
+    if im is None:
+        im = Image.new("RGB", (1080, 1920), (20, 17, 15))
+    tmp = dst_path + ".tmp"
+    try:
+        im.save(tmp, "JPEG", quality=92, subsampling=0, optimize=True)
+        with open(tmp, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_upload(data, name, album="", artist="", fit="auto", title="", date="", focal=None, poster=None):
+    """A picture (or H.264 MP4 video / Pixel Motion Photo) from the phone or Mac -> stored on the
+    gallery partition at full Q92 4:4:4 quality. Returns the new entry."""
     from PIL import Image, ImageOps, UnidentifiedImageError
     if not os.path.ismount("/media/eo1gallery"):
         raise RuntimeError("the gallery storage is not mounted")
     if os.statvfs("/media/eo1gallery").f_bavail * os.statvfs("/media/eo1gallery").f_frsize < 10 * 1024 * 1024:
         raise RuntimeError("not enough free space on gallery storage")
     os.makedirs(UPLOADS, exist_ok=True)
+    ext = os.path.splitext(name or "")[1].lower()
+    is_video_upload = ext in (".mp4", ".mov", ".m4v") or (len(data) >= 12 and data[4:8] == b"ftyp")
+    clean_title = _clean_text(title, 80) or _clean_text(
+        os.path.splitext(os.path.basename(name or ""))[0].replace("_", " "), 80
+    ) or ("Video clip" if is_video_upload else "From your phone")
+    clean_album = _clean_text(album, 60)
+    clean_artist = _clean_text(artist, 80)
+    clean_date = _clean_text(date, 40)
+    clean_fit = _clean_fit(fit)
+    clean_focal = _clean_focal(focal[0], focal[1]) if isinstance(focal, (list, tuple)) and len(focal) == 2 else None
+
+    if is_video_upload:
+        mp4 = _mp4_info(data)
+        if not mp4["valid"]:
+            raise RuntimeError("unsupported video format — upload an H.264 MP4 file")
+        with UPLOAD_DECODE_LOCK, UPLOADS_LOCK:
+            uid = "%d" % int(time.time() * 1000)
+            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")) or os.path.exists(os.path.join(UPLOADS, uid + ".mp4")):
+                uid = "%d" % (int(uid) + 1)
+            _write_atomic(os.path.join(UPLOADS, uid + ".mp4"), data)
+            _save_poster_jpeg(poster, os.path.join(UPLOADS, uid + ".jpg"))
+            entry = {"id": uid, "type": "video", "title": clean_title, "added": int(time.time())}
+            if clean_album and clean_album != PHONE_ALBUM:
+                entry["album"] = clean_album
+            if clean_artist:
+                entry["artist"] = clean_artist
+            if clean_date:
+                entry["date"] = clean_date
+            if clean_fit != "auto":
+                entry["fit"] = clean_fit
+            if clean_focal:
+                entry["focal"] = clean_focal
+            items = uploads_index()
+            items.append(entry)
+            uploads_save(items)
+        return entry
+
     with UPLOAD_DECODE_LOCK:
         try:
             im = Image.open(io.BytesIO(data))
         except UnidentifiedImageError as ex:
-            ext = os.path.splitext(name or "")[1].lower()
             if ext in (".heic", ".heif"):
                 raise RuntimeError("HEIC image could not be decoded on the EO1 — try uploading from Safari or as JPEG") from ex
             raise
+        if not clean_date:
+            clean_date = _extract_exif_date(im)
+        # Pixel Motion Photo: extract embedded MP4 if it is ready for native 1920x1080 H.264 playback
+        motion_mp4 = _extract_motion_mp4(data)
+        motion_playable = False
+        if motion_mp4:
+            mi = _mp4_info(motion_mp4)
+            motion_playable = mi["valid"] and mi["h264"] and mi["width"] == 1920 and mi["height"] == 1080
         if im.format == "JPEG":
             im.draft("RGB", (2560 * 2, 2560 * 2))
         im = ImageOps.exif_transpose(im) or im
@@ -673,7 +881,7 @@ def save_upload(data, name, album="", artist="", fit="auto", title=""):
             im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
         with UPLOADS_LOCK:
             uid = "%d" % int(time.time() * 1000)
-            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")):
+            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")) or os.path.exists(os.path.join(UPLOADS, uid + ".mp4")):
                 uid = "%d" % (int(uid) + 1)
             path = os.path.join(UPLOADS, uid + ".jpg")
             tmp = path + ".tmp"
@@ -688,19 +896,20 @@ def save_upload(data, name, album="", artist="", fit="auto", title=""):
                 except OSError:
                     pass
                 raise
-            clean_title = _clean_text(title, 80) or _clean_text(
-                os.path.splitext(os.path.basename(name or ""))[0].replace("_", " "), 80
-            ) or "From your phone"
-            clean_album = _clean_text(album, 60)
-            clean_artist = _clean_text(artist, 80)
-            clean_fit = _clean_fit(fit)
             entry = {"id": uid, "title": clean_title, "added": int(time.time())}
+            if motion_playable:
+                _write_atomic(os.path.join(UPLOADS, uid + ".mp4"), motion_mp4)
+                entry["type"] = "video"
             if clean_album and clean_album != PHONE_ALBUM:
                 entry["album"] = clean_album
             if clean_artist:
                 entry["artist"] = clean_artist
+            if clean_date:
+                entry["date"] = clean_date
             if clean_fit != "auto":
                 entry["fit"] = clean_fit
+            if clean_focal:
+                entry["focal"] = clean_focal
             items = uploads_index()
             items.append(entry)
             uploads_save(items)
@@ -720,10 +929,11 @@ def bulk_uploads(ids, action, album="", fit="auto"):
             for e in items:
                 if e.get("id") in wanted:
                     changed += 1
-                    try:
-                        os.remove(os.path.join(UPLOADS, e["id"] + ".jpg"))
-                    except OSError:
-                        pass
+                    for ext in (".jpg", ".mp4"):
+                        try:
+                            os.remove(os.path.join(UPLOADS, e["id"] + ext))
+                        except OSError:
+                            pass
                 else:
                     keep.append(e)
             if changed:
@@ -748,6 +958,53 @@ def bulk_uploads(ids, action, album="", fit="auto"):
         if changed:
             uploads_save(items)
         return changed
+
+
+def rename_upload_album(old_name, new_name):
+    """Rename a custom upload album across all matching photos and active album filter. Returns updated count."""
+    old_clean = _clean_text(old_name, 60)
+    new_clean = _clean_text(new_name, 60)
+    if not old_clean or old_clean == PHONE_ALBUM or not new_clean or old_clean == new_clean:
+        return 0
+    with UPLOADS_LOCK:
+        items = uploads_index()
+        changed = 0
+        for e in items:
+            if e.get("album") == old_clean:
+                changed += 1
+                if new_clean == PHONE_ALBUM:
+                    e.pop("album", None)
+                else:
+                    e["album"] = new_clean
+        if changed:
+            uploads_save(items)
+    if changed:
+        with SETTINGS_LOCK:
+            cur = load_settings()
+            albs = cur.get("albums")
+            if isinstance(albs, list) and old_clean in albs:
+                mapped = [new_clean if a == old_clean else a for a in albs]
+                cur["albums"] = list(dict.fromkeys(mapped))
+                save_settings(cur)
+    return changed
+
+
+def reorder_uploads(order_ids):
+    """Reorder uploaded photos according to order_ids (subset-safe: only reorders slots of the listed IDs)."""
+    wanted = [str(i) for i in order_ids if isinstance(i, str) and i.isdigit()]
+    if not wanted:
+        return False
+    with UPLOADS_LOCK:
+        items = uploads_index()
+        by_id = {e.get("id"): e for e in items}
+        ordered = [by_id[i] for i in wanted if i in by_id]
+        if len(ordered) < 2:
+            return False
+        wanted_set = {e["id"] for e in ordered}
+        it = iter(ordered)
+        merged = [next(it) if e.get("id") in wanted_set else e for e in items]
+        uploads_save(merged)
+        return True
 
 
 HIDDEN = "/media/eo1gallery/hidden.json"        # items hidden from the phone: [{"id", "title"}], kept on the frame
@@ -1596,21 +1853,45 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(403, "That code is not valid (any more): start again on the control page")
             ok, msg = pairing.add(body)
             return self.reply(200 if ok else 400, msg)
-        if u.path == "/upload":                   # a picture from the control page: the raw file as the body
+        if u.path == "/upload":                   # a picture or short H.264 MP4 video from phone / Mac
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
             c = conf()
             if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
                 return self.reply(403, "Invalid token")
-            if not 0 < n <= 40_000_000:
-                return self.reply(413, "picture too large (40 MB max)")
-            data = self.rfile.read(n)
+            if not 0 < n <= 60_000_000:
+                return self.reply(413, "file too large (60 MB max)")
+            body = self.rfile.read(n)
+            ctype = self.headers.get("Content-Type", "")
+            poster = None
+            name = q.get("name", "")
+            if "multipart/form-data" in ctype.lower():
+                fields, files = _parse_multipart(ctype, body)
+                for fk, fv in fields.items():
+                    if fk not in q:
+                        q[fk] = fv
+                data = None
+                for field, fname, _, fdata in files:
+                    if field == "poster":
+                        poster = fdata
+                    elif data is None:
+                        data = fdata
+                        if not name and fname:
+                            name = fname
+                if not data:
+                    return self.reply(400, "no file in upload")
+            else:
+                data = body
+            focal = (q["fx"], q["fy"]) if ("fx" in q and "fy" in q) else None
             try:
                 e = save_upload(
-                    data, q.get("name", ""),
+                    data, name,
                     album=q.get("album", ""),
                     artist=q.get("artist", ""),
                     fit=q.get("fit", "auto"),
                     title=q.get("title", ""),
+                    date=q.get("date", ""),
+                    focal=focal,
+                    poster=poster,
                 )
                 end_welcome()
                 return self.reply(200, "Saved: " + e["title"], {"upload": e})
@@ -1855,7 +2136,7 @@ class H(BaseHTTPRequestHandler):
                 buf = io.BytesIO()
                 im.save(buf, "JPEG", quality=75, optimize=True, progressive=True)
             return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue(), cache=cache, etag=etag)
-        if cmd == "updateUpload":                # edit title, artist, album, or per-image fit on an uploaded photo
+        if cmd == "updateUpload":                # edit title, artist, date, album, fit, or focal point on an upload
             uid = q.get("id", "")
             if not uid.isdigit():
                 return self.reply(400, "id")
@@ -1878,6 +2159,12 @@ class H(BaseHTTPRequestHandler):
                         found["artist"] = a
                     else:
                         found.pop("artist", None)
+                if "date" in q:
+                    dt = _clean_text(q["date"], 40)
+                    if dt:
+                        found["date"] = dt
+                    else:
+                        found.pop("date", None)
                 if "album" in q:
                     alb = _clean_text(q["album"], 60)
                     if alb and alb != PHONE_ALBUM:
@@ -1890,9 +2177,40 @@ class H(BaseHTTPRequestHandler):
                         found["fit"] = ft
                     else:
                         found.pop("fit", None)
+                if q.get("resetFocal") in ("1", "true", "yes"):
+                    found.pop("focal", None)
+                elif "fx" in q and "fy" in q:
+                    fc = _clean_focal(q["fx"], q["fy"])
+                    if fc:
+                        found["focal"] = fc
+                    else:
+                        found.pop("focal", None)
                 uploads_save(items)
             player_local_cmd("refresh")
             return self.reply(200, "Saved: " + found.get("title", ""), {"upload": found})
+        if cmd == "renameAlbum":                 # rename a custom uploaded album across all its photos
+            old_alb = _clean_text(q.get("old", ""), 60)
+            new_alb = _clean_text(q.get("new", ""), 60)
+            if not old_alb or old_alb == PHONE_ALBUM:
+                return self.reply(400, "cannot rename the default album")
+            if not new_alb:
+                return self.reply(400, "new album name required")
+            n = rename_upload_album(old_alb, new_alb)
+            if not n:
+                return self.reply(404, "no pictures in that album")
+            player_local_cmd("refresh")
+            return self.reply(200, 'Renamed "%s" to "%s"' % (old_alb, new_alb), {"count": n, "album": new_alb})
+        if cmd == "reorderUploads":              # manual display order for uploaded photos (used when Shuffle is off)
+            try:
+                order = json.loads(q.get("order", "[]"))
+                if not isinstance(order, list) or len(order) > 1000:
+                    raise ValueError
+            except ValueError:
+                return self.reply(400, "order: JSON array of picture ids")
+            if not reorder_uploads(order):
+                return self.reply(400, "need at least 2 matching pictures to reorder")
+            player_local_cmd("refresh")
+            return self.reply(200, "Order saved")
         if cmd == "bulkUploads":                 # multi-select move to album, change fit, or delete uploaded photos
             action = q.get("action", "")
             if action not in ("move", "fit", "delete"):
@@ -1990,9 +2308,9 @@ class H(BaseHTTPRequestHandler):
                     if q["font"] not in ("sans", "eo", "serif"):
                         return self.reply(400, "font: sans, eo or serif")
                     cur["font"] = q["font"]
-                elif q.get("edges"):                   # around pictures: blur, mat, black, or fill (smart crop)
-                    if q["edges"] not in ("blur", "mat", "black", "fill"):
-                        return self.reply(400, "edges: blur, mat, black or fill")
+                elif q.get("edges"):                   # around pictures: blur, mat, paper, black, or fill (smart crop)
+                    if q["edges"] not in ("blur", "mat", "paper", "black", "fill"):
+                        return self.reply(400, "edges: blur, mat, paper, black or fill")
                     cur["edges"] = q["edges"]
                 elif q.get("style"):                   # title overlay style: caption or placard
                     if q["style"] not in ("caption", "placard"):
@@ -2089,10 +2407,11 @@ class H(BaseHTTPRequestHandler):
                 keep = [e for e in items if e["id"] != q.get("id")]
                 if len(keep) == len(items):
                     return self.reply(404, "no such picture")
-                try:
-                    os.remove(os.path.join(UPLOADS, q.get("id") + ".jpg"))
-                except OSError:
-                    pass
+                for ext in (".jpg", ".mp4"):
+                    try:
+                        os.remove(os.path.join(UPLOADS, q.get("id") + ext))
+                    except OSError:
+                        pass
                 uploads_save(keep)
             return self.reply(200, "Deleted")
         if cmd == "setTime":
