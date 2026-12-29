@@ -569,6 +569,21 @@
       </div>
     </details>
 
+    <details class="card fold" id="backupfold">
+      <summary><span>Backup &amp; Restore</span><span class="fold-r"><span class="muted">USB stick safety</span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div class="muted">Save your settings and uploaded photos to a single <code>.tar.gz</code> archive so moving to a fresh USB stick is one step.</div>
+        <div class="row2">
+          <button class="primary" onclick="downloadBackup(true)">Full backup</button>
+          <button onclick="downloadBackup(false)">Settings only</button>
+        </div>
+        <div class="sep">
+          <label class="file" style="display:block;width:100%">Restore from backup (.tar.gz)<input type="file" id="restorefile" accept=".tar.gz,.tgz,application/gzip,application/x-gzip" onchange="restoreBackup(this)"></label>
+          <div class="muted" id="backupmsg">Restores display settings, hidden items, and uploaded photos without changing your Wi-Fi.</div>
+        </div>
+      </div>
+    </details>
+
     <details class="card fold" id="namefold">
       <summary><span>Name</span><span class="fold-r"><span class="muted" id="namenow"></span><span class="chev">▸</span></span></summary>
       <div class="fold-body">
@@ -1752,6 +1767,34 @@ function openBig() {
 function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); bigTimer = null; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeBig(); closeUploadModal(); } });
 function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
+function downloadBackup(withPhotos) {
+  const url = '/?' + new URLSearchParams({cmd: 'backup', photos: withPhotos ? '1' : '0', token: T});
+  $('backupmsg').textContent = withPhotos ? 'Preparing full backup download…' : 'Preparing settings backup download…';
+  location.href = url;
+}
+async function restoreBackup(input) {
+  const f = input && input.files && input.files[0];
+  if (!f) return;
+  if (!confirm(`Restore from "${f.name}"? This replaces your current display settings and uploaded photos index.`)) {
+    input.value = '';
+    return;
+  }
+  input.disabled = true;
+  $('backupmsg').textContent = `Restoring ${f.name}…`;
+  try {
+    const r = await fetch('/restore?' + new URLSearchParams({token: T}), {method: 'POST', body: f});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.statustext || ('HTTP ' + r.status));
+    $('backupmsg').textContent = j.statustext || 'Backup restored';
+    toast(j.statustext || 'Backup restored');
+    refresh(true);
+  } catch (e) {
+    $('backupmsg').textContent = 'Restore failed: ' + e.message;
+    toast('Restore failed: ' + e.message);
+  }
+  input.disabled = false;
+  input.value = '';
+}
 // Same-origin cookie + PWA service worker for Android "Share -> EO1" Web Share Target
 try { document.cookie = 'eo1_token=' + encodeURIComponent(T) + '; Path=/; SameSite=Lax; Max-Age=31536000'; } catch (e) {}
 if ('serviceWorker' in navigator) {

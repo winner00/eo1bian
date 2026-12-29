@@ -1124,6 +1124,150 @@ def reorder_uploads(order_ids):
         return True
 
 
+class _ChunkedWriter:
+    """Minimal HTTP/1.1 Transfer-Encoding: chunked writer for streaming large backups with O(1) RAM."""
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+
+    def write(self, data):
+        if data:
+            self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self):
+        self.wfile.flush()
+
+    def finish(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+
+_BACKUP_MEDIA_RE = re.compile(r"^uploads/[0-9]+\.(jpg|mp4)$")
+
+
+def build_backup_tar(fileobj, include_photos=True):
+    """Stream an EO1bian backup .tar.gz (settings, hidden list, eo1.conf, and optionally all uploads) into fileobj."""
+    import tarfile
+    meta = json.dumps({
+        "format": 1,
+        "version": VERSION,
+        "hostname": socket.gethostname(),
+        "created": int(time.time()),
+        "include_photos": bool(include_photos),
+    }, indent=2).encode("utf-8")
+    with tarfile.open(fileobj=fileobj, mode="w|gz", compresslevel=1) as tf:
+        def _add_bytes(arcname, raw):
+            ti = tarfile.TarInfo(arcname)
+            ti.size = len(raw)
+            ti.mtime = int(time.time())
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(raw))
+
+        def _add_file(path, arcname):
+            if os.path.isfile(path):
+                tf.add(path, arcname=arcname, recursive=False)
+
+        _add_bytes("backup-meta.json", meta)
+        with SETTINGS_LOCK:
+            _add_file(SETTINGS, "settings.json")
+        with HIDDEN_LOCK:
+            _add_file(HIDDEN, "hidden.json")
+        _add_file(CONF, "eo1.conf")
+        if include_photos:
+            with UPLOADS_LOCK:
+                items = uploads_index()
+                _add_file(os.path.join(UPLOADS, "index.json"), "uploads/index.json")
+                for e in items:
+                    uid = str(e.get("id") or "")
+                    if not uid.isdigit():
+                        continue
+                    for ext in (".jpg", ".mp4"):
+                        p = os.path.join(UPLOADS, uid + ext)
+                        if os.path.isfile(p):
+                            _add_file(p, "uploads/" + uid + ext)
+
+
+def restore_backup_tar(tar_path):
+    """Validate and atomically restore settings.json, hidden.json, and uploads/* from a backup .tar.gz archive.
+    Leaves active eo1.conf Wi-Fi credentials untouched so a restore cannot lock out network access."""
+    import shutil
+    import tarfile
+    restored = {"settings": False, "hidden": False, "uploads": 0}
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members or len(members) > 5000:
+            raise ValueError("backup archive is empty or has too many entries")
+        # First pass: strict security validation of every archive member before writing anything
+        by_name = {}
+        for m in members:
+            name = m.name.lstrip("./")
+            if not name or name.startswith("/") or ".." in name.split("/") or not m.isfile():
+                raise ValueError("unsupported or unsafe entry in backup: %s" % m.name)
+            if name not in ("backup-meta.json", "settings.json", "hidden.json", "eo1.conf", "uploads/index.json") \
+                    and not _BACKUP_MEDIA_RE.fullmatch(name):
+                raise ValueError("unexpected entry in backup: %s" % name)
+            if m.size > 64 * 1024 * 1024:
+                raise ValueError("entry too large in backup: %s" % name)
+            by_name[name] = m
+
+        if "backup-meta.json" in by_name:
+            meta = json.loads(tf.extractfile(by_name["backup-meta.json"]).read().decode("utf-8"))
+            if not isinstance(meta, dict) or meta.get("format") != 1:
+                raise ValueError("unsupported backup format")
+
+        if "settings.json" in by_name:
+            raw_s = json.loads(tf.extractfile(by_name["settings.json"]).read().decode("utf-8"))
+            if not isinstance(raw_s, dict):
+                raise ValueError("settings.json in backup is not a JSON object")
+            os.makedirs(os.path.dirname(SETTINGS) or ".", exist_ok=True)
+            with SETTINGS_LOCK:
+                save_settings(raw_s)
+            restored["settings"] = True
+            # Reload in-memory dark-sleep and auto-brightness range settings
+            sd = raw_s.get("darkSleep")
+            if isinstance(sd, dict):
+                if "enabled" in sd:
+                    DARK_CFG["enabled"] = bool(sd["enabled"])
+                if isinstance(sd.get("lux"), (int, float)) and not isinstance(sd.get("lux"), bool):
+                    DARK_CFG["lux"] = max(0.5, min(20.0, float(sd["lux"])))
+                if isinstance(sd.get("delay"), (int, float)) and not isinstance(sd.get("delay"), bool):
+                    DARK_CFG["delay"] = max(30, min(1800, int(sd["delay"])))
+            sa = raw_s.get("auto")
+            if isinstance(sa, dict):
+                for k in ("min", "max", "offset"):
+                    if k in sa and isinstance(sa[k], (int, float)) and not isinstance(sa[k], bool):
+                        AUTO[k] = int(sa[k])
+
+        if "hidden.json" in by_name:
+            raw_h = json.loads(tf.extractfile(by_name["hidden.json"]).read().decode("utf-8"))
+            if not isinstance(raw_h, list):
+                raise ValueError("hidden.json in backup is not a JSON list")
+            os.makedirs(os.path.dirname(HIDDEN) or ".", exist_ok=True)
+            with HIDDEN_LOCK:
+                hidden_save(raw_h)
+            restored["hidden"] = True
+
+        if "uploads/index.json" in by_name:
+            raw_u = json.loads(tf.extractfile(by_name["uploads/index.json"]).read().decode("utf-8"))
+            if not isinstance(raw_u, list) or not all(isinstance(e, dict) and str(e.get("id", "")).isdigit() for e in raw_u):
+                raise ValueError("uploads/index.json in backup is invalid")
+            os.makedirs(UPLOADS, exist_ok=True)
+            with UPLOADS_LOCK:
+                for name, m in by_name.items():
+                    if _BACKUP_MEDIA_RE.fullmatch(name):
+                        dst = os.path.join(UPLOADS, os.path.basename(name))
+                        tmp = dst + ".tmp"
+                        with tf.extractfile(m) as src, open(tmp, "wb") as out:
+                            shutil.copyfileobj(src, out, 65536)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        os.replace(tmp, dst)
+                uploads_save(raw_u)
+                restored["uploads"] = len(raw_u)
+    return restored
+
+
 HIDDEN = "/media/eo1gallery/hidden.json"        # items hidden from the phone: [{"id", "title"}], kept on the frame
 
 
@@ -2055,6 +2199,46 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if u.path == "/restore":                  # restore settings, hidden list, and uploads from a backup .tar.gz
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+            c = conf()
+            if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
+                return self.reply(403, "Invalid token")
+            if not 0 < n <= 512 * 1024 * 1024:
+                self.close_connection = True
+                return self.reply(413, "backup too large (512 MB max)")
+            stage_dir = os.path.dirname(SETTINGS) or "/tmp"
+            os.makedirs(stage_dir, exist_ok=True)
+            stage_path = os.path.join(stage_dir, ".restore-%d.tar.gz.tmp" % int(time.time() * 1000))
+            try:
+                rem = n
+                with open(stage_path, "wb") as sf:
+                    while rem > 0:
+                        chunk = self.rfile.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        sf.write(chunk)
+                        rem -= len(chunk)
+                if rem != 0:
+                    return self.reply(400, "incomplete backup upload")
+                res = restore_backup_tar(stage_path)
+                WEATHER_NOW.set()
+                player_local_cmd("refresh")
+                parts = []
+                if res["settings"]:
+                    parts.append("settings")
+                if res["uploads"]:
+                    parts.append("%d %s" % (res["uploads"], "picture" if res["uploads"] == 1 else "pictures"))
+                if res["hidden"]:
+                    parts.append("hidden list")
+                return self.reply(200, "Restored " + (", ".join(parts) or "backup"), {"restored": res})
+            except Exception as ex:  # noqa: BLE001
+                return self.reply(400, "Could not restore backup: %s" % ex)
+            finally:
+                try:
+                    os.unlink(stage_path)
+                except OSError:
+                    pass
         if n >= 65536:
             self.close_connection = True
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"), keep_blank_values=True) if 0 < n < 65536 else {}
@@ -3086,6 +3270,24 @@ class H(BaseHTTPRequestHandler):
             unit = "eo1-player" if os.path.exists("/run/eo1-player-native") else "eo1-kiosk"
             sh("systemctl restart " + unit)
             return self.reply(200, "Restarting " + unit)
+        if cmd == "backup":                      # stream settings, hidden list, eo1.conf, and optionally all uploads
+            include_photos = q.get("photos", "1").lower() not in ("0", "false", "no", "off")
+            safe_host = re.sub(r"[^A-Za-z0-9_.-]+", "-", socket.gethostname()) or "eo1"
+            stamp = time.strftime("%Y-%m-%d")
+            kind = "full" if include_photos else "settings"
+            fname = "%s-backup-%s-%s.tar.gz" % (safe_host, kind, stamp)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            cw = _ChunkedWriter(self.wfile)
+            build_backup_tar(cw, include_photos=include_photos)
+            cw.finish()
+            return
         if cmd == "log":
             _, out, _ = sh("journalctl -b --no-pager -n 300", timeout=20)
             return self.reply(200, "", ctype="text/plain; charset=utf-8", body=out.encode())
