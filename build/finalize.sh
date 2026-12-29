@@ -36,7 +36,7 @@ rm -f /etc/resolv.conf 2>/dev/null || true   # docker bind-mounts it; the export
 systemctl set-default graphical.target
 systemctl enable eo1-config.service eo1-agent.service eo1-kiosk.service eo1-player.service eo1-trial.service eo1-wifi-fast.service \
 	eo1-bootlog.timer eo1-gallery-sync.timer eo1-trace.service eo1-buttons.service eo1-seed.timer eo1-boottime.service \
-	eo1-netwatch.service eo1-resolv.path media-eo1gallery.mount systemd-networkd.service wpa_supplicant@wlan0.service eo1-preload.service \
+	eo1-netwatch.service eo1-resolv.path media-eo1gallery.mount systemd-networkd.service wpa_supplicant@wlan0.service \
 	NetworkManager.service ssh.service avahi-daemon.service systemd-timesyncd.service
 systemctl mask getty@tty1.service systemd-backlight@.service
 # no background apt or e2scrub on a USB stick (wear, CPU); updates are done by rebuilding the image

@@ -18,7 +18,6 @@ if [ -e /run/eo1-player-native ]; then
 	done
 	t_page=$(up)
 	page="native player: $(cat /run/eo1-player.json 2>/dev/null | cut -c1-80)"
-	t_cage=""; t_browser=""; t_shot=""; shot=""
 	sleep 10
 	J=$(journalctl -b --no-pager -o short-monotonic 2>/dev/null)
 	ts() { echo "$J" | grep -E "$1" | head -n 1 | sed -n 's/^\[ *\([0-9.]*\)\].*/\1/p'; }

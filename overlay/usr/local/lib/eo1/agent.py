@@ -43,7 +43,6 @@ CONF = "/etc/eo1/eo1.conf"
 STICK = "/media/eo1usb"
 DEVTOOLS = "http://127.0.0.1:9222"
 KIOSK_USER = "eo1"
-STARTED = time.time()
 STATE = {"brightness": None, "last_poll_cmd": 0}
 SCREEN_LOCK = threading.Lock()
 WANTED = "/run/eo1-brightness"   # the brightness asked for (0-255), before the night cap
@@ -1223,7 +1222,6 @@ def current_brightness():
 
 
 # ------------------------------------------------------------------ Chromium DevTools
-PLAYER_PID = "/run/eo1-player.pid"
 PLAYER_STATUS = "/run/eo1-player.json"
 
 

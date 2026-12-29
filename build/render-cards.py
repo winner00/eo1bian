@@ -20,7 +20,6 @@ os.makedirs(OUT, exist_ok=True)
 
 ns["conf"] = lambda: {"token": TOKEN}
 screens = {
-    "screen-5-welcome": ns["welcome"]("192.168.1.50"),
     "screen-1-setup": card("Set up this EO1", ["!First turn off mobile data on your phone"],
                            [("WIFI:T:WPA;S:EO1-setup-4F2A;P:48213907;;", "", ["1. Join the Wi-Fi EO1-setup-4F2A", "password 48213907"]),
                             ("http://192.168.4.1:2324/setup#token=" + TOKEN, "", ["2. Open the setup page", "192.168.4.1:2324/setup"])]),

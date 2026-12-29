@@ -31,12 +31,6 @@ def find_node(src, pattern, start=0):
     raise SystemExit("unbalanced braces")
 
 
-def insert_props(src, pattern, props, start=0):
-    a, b = find_node(src, pattern, start)
-    brace = src.index("{", a)
-    return src[:brace + 1] + "\n" + props + src[brace + 1:]
-
-
 def set_status(src, a, b, status):
     body = src[a:b]
     brace = body.index("{")

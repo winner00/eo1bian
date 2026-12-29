@@ -3,7 +3,7 @@
 
 The IPU display processor blends its two layers (background = primary plane, foreground = overlay plane) with a
 global alpha in hardware, but the 6.1 driver always programs 0xff. With the standard DRM plane "alpha" property
-(0..0xffff) the overlay's global alpha is settable per atomic commit, so eo1-compose can cross-fade two live
+(0..0xffff) the overlay's global alpha is settable per atomic commit, so eo1-layers can cross-fade two live
 videos (or a video and a picture) without the CPU touching a pixel, and without ever switching a plane on or off
 (switching the overlay on drew a short black line on the panel).
 
