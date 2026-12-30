@@ -1,4 +1,4 @@
-"""The first-start splash: debian/docs/eo1bian.png (portrait 1080x1920) -> the files the EO1 shows while it starts,
+"""The first-start splash: debian/docs/eo1bian-boot.png (portrait 1080x1920) -> the files the EO1 shows while it starts,
 made with the agent's own splash_images() so the format is exactly what the frame writes for "the last picture":
    out/state-default/splash.fb.gz   raw RGB565 for the initramfs (shown within seconds of power-on)
    out/state-default/last.jpg       for the player until the setup screen or the first picture

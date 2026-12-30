@@ -12,6 +12,8 @@ on:
       - main
       - "fix/**"
       - "feat/**"
+      - "perf/**"
+      - "chore/**"
   pull_request:
 
 permissions:
@@ -34,9 +36,11 @@ jobs:
 
       - name: Run Python test suites
         run: |
-          python3 -I build/test_ntfyremote.py
-          python3 -I build/test_reliability.py
-          python3 -I build/test_security_and_opt.py
+          for t in build/test_*.py; do
+            [ "$t" = "build/test_immich.py" ] && continue
+            echo "=== Running $t ==="
+            python3 -I "$t"
+          done
 
       - name: Compile C helpers and U-Boot script
         run: |

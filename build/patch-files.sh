@@ -11,7 +11,7 @@ usr/local/lib/eo1/gallery-sync.py usr/local/lib/eo1/eo-art-rescue.py usr/local/l
 etc/systemd/system/eo1-gallery-sync.timer
 etc/systemd/system/eo1-config.service etc/systemd/system/eo1-player.service
 etc/systemd/system/eo1-kiosk.service etc/systemd/system/eo1-agent.service etc/systemd/system/eo1-buttons.service
-etc/systemd/system/eo1-trial.service etc/systemd/system/eo1-trace.service etc/systemd/system/eo1-preload.service
+etc/systemd/system/eo1-trial.service etc/systemd/system/eo1-trace.service
 etc/systemd/system/eo1-bootlog.service etc/systemd/system/eo1-bootlog.timer etc/systemd/system/eo1-seed.service
 etc/systemd/system/eo1-seed.timer etc/systemd/system/eo1-boottime.service etc/systemd/system/eo1-netwatch.service
 etc/systemd/system/eo1-resolv.path etc/systemd/system/eo1-resolv.service
@@ -35,7 +35,6 @@ if [ -f ../out/eo1-show ]; then cp -f ../out/eo1-show usr/local/bin/eo1-show; FI
 if [ -f ../out/eo1-video ]; then cp -f ../out/eo1-video usr/local/bin/eo1-video; FILES="$FILES usr/local/bin/eo1-video"; fi
 if [ -f ../out/eo1-layers ]; then cp -f ../out/eo1-layers usr/local/bin/eo1-layers; FILES="$FILES usr/local/bin/eo1-layers"; fi
 if [ -f ../out/eo1-grab ]; then cp -f ../out/eo1-grab usr/local/bin/eo1-grab; FILES="$FILES usr/local/bin/eo1-grab"; fi
-if [ -f ../out/eo1-compose ]; then cp -f ../out/eo1-compose usr/local/bin/eo1-compose; FILES="$FILES usr/local/bin/eo1-compose"; fi
 # GStreamer elements missing from the root filesystem (qtdemux, v4l2h264dec, h264parse, kmssink): build/gst-plugins.sh
 if [ -d ../out/gst/usr ]; then
 	cp -a ../out/gst/usr/. usr/
