@@ -128,8 +128,17 @@
   #upmodal.open { display: flex; }
   .modal-box { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px;
                width: 100%; max-width: 440px; max-height: 92vh; overflow-y: auto; display: grid; gap: 10px; }
-  .modal-head { display: grid; grid-template-columns: 76px 1fr; gap: 12px; align-items: center; }
-  .modal-head img { width: 76px; aspect-ratio: 9/16; object-fit: cover; border-radius: 8px; background: #000; }
+  .modal-head { display: grid; grid-template-columns: 112px 1fr; gap: 12px; align-items: start; }
+  .focal-wrap { position: relative; width: 112px; border-radius: 8px; overflow: hidden; background: #000;
+                cursor: crosshair; touch-action: none; border: 1px solid var(--line); }
+  .focal-wrap img { width: 100%; display: block; max-height: 180px; object-fit: contain; pointer-events: none; }
+  .focal-dot { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%;
+               border: 2px solid #fff; background: rgba(240,162,74,.75); box-shadow: 0 0 0 1px rgba(0,0,0,.7);
+               pointer-events: none; left: 50%; top: 50%; }
+  .thumb .vid-tag { position: absolute; left: 6px; top: 6px; font-size: 11px; font-weight: 700;
+                    background: rgba(0,0,0,.72); color: #fff; padding: 2px 6px; border-radius: 6px; pointer-events: none; }
+  .ord-bar { position: absolute; left: 4px; right: 4px; top: 4px; display: flex; justify-content: space-between; gap: 4px; z-index: 2; }
+  .ord-bar button { min-height: 30px; padding: 2px 8px; font-size: 13px; background: rgba(20,17,15,.85); border-color: rgba(255,255,255,.28); }
   button.danger { background: rgba(229,103,90,.16); border-color: var(--danger); color: var(--danger); }
   body.landscape .now { grid-template-columns: 144px 1fr; }
   body.landscape .now img { width: 144px; aspect-ratio: 16/9; }
@@ -256,12 +265,14 @@
         <input class="text-in" id="upalbumnew" maxlength="60" placeholder="New album name" style="display:none" autocomplete="off">
       </div>
       <div class="dropzone" id="dropzone">
-        <label class="file">＋ Add pictures<input type="file" id="upfile" accept="image/*,.heic,.heif" multiple onchange="upload(this.files, this)"></label>
-        <div class="muted" id="upstatus">Tap a photo below to show, edit, or delete · use Select for bulk actions</div>
+        <label class="file">＋ Add pictures or video<input type="file" id="upfile" accept="image/*,.heic,.heif,video/mp4,video/quicktime,.mp4,.mov" multiple onchange="upload(this.files, this)"></label>
+        <div class="muted" id="upstatus">Tap a photo below to show, edit, or delete · use Select or Order for batch actions</div>
         <div class="prog" id="upprog"><i id="upbar"></i></div>
       </div>
-      <div id="uptools" style="display:none;gap:8px;align-items:center">
-        <select id="upfilter" style="flex:1" onchange="setUpFilter(this.value)"></select>
+      <div id="uptools" style="display:none;gap:8px;align-items:center;flex-wrap:wrap">
+        <select id="upfilter" style="flex:1;min-width:140px" onchange="setUpFilter(this.value)"></select>
+        <button id="uprenamebtn" style="display:none;min-height:44px;padding:8px 12px" onclick="renameSelectedAlbum()">Rename</button>
+        <button id="upordbtn" style="min-height:44px;padding:8px 12px" onclick="toggleUpReorder()">Order</button>
         <button id="upselbtn" style="min-height:44px;padding:8px 14px" onclick="toggleUpSelect()">Select</button>
       </div>
       <div id="upbulk" class="bulkbar" style="display:none">
@@ -309,6 +320,7 @@
         <div class="switch">
           <button id="edges-blur" onclick="cmd('titles', {edges: 'blur'})">Blur</button>
           <button id="edges-mat" onclick="cmd('titles', {edges: 'mat'})">Mat</button>
+          <button id="edges-paper" onclick="cmd('titles', {edges: 'paper'})">Paper</button>
           <button id="edges-black" onclick="cmd('titles', {edges: 'black'})">Black</button>
           <button id="edges-fill" onclick="cmd('titles', {edges: 'fill'})">Fill</button>
         </div>
@@ -339,9 +351,31 @@
           <button id="clock-top-right" onclick="cmd('titles', {clock: 'top-right'})">Top right</button>
           <button id="clock-bottom-right" onclick="cmd('titles', {clock: 'bottom-right'})">Bottom right</button>
         </div>
-        <div class="switch" id="clock24row" style="display:none">
-          <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
-          <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
+        <div id="clockopts" style="display:none;gap:8px">
+          <div class="switch" id="clock24row">
+            <button id="c24-off" onclick="cmd('titles', {clock24h: 'off'})">12-hour</button>
+            <button id="c24-on" onclick="cmd('titles', {clock24h: 'on'})">24-hour</button>
+          </div>
+          <div class="switch">
+            <button id="cdate-off" onclick="cmd('titles', {clockDate: 'off'})">Time only</button>
+            <button id="cdate-on" onclick="cmd('titles', {clockDate: 'on'})">Show date</button>
+          </div>
+          <div class="switch">
+            <button id="cwx-off" onclick="toggleWeather(false)">No weather</button>
+            <button id="cwx-on" onclick="toggleWeather(true)">Local weather</button>
+          </div>
+          <div id="cwxopts" style="display:none;gap:8px">
+            <div class="muted" id="wxnow">Set your city for a small cached temperature next to the clock.</div>
+            <div style="display:flex;gap:8px">
+              <input class="text-in" id="wxq" placeholder="City, e.g. Seattle" autocomplete="off" onkeydown="if (event.key === 'Enter') searchWeather()">
+              <button id="wxfind" style="min-height:44px;padding:8px 14px" onclick="searchWeather()">Find</button>
+            </div>
+            <div id="wxresults" style="display:grid;gap:6px"></div>
+            <div class="switch">
+              <button id="wxu-f" onclick="setWeatherUnit('f')">°F</button>
+              <button id="wxu-c" onclick="setWeatherUnit('c')">°C</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -403,6 +437,30 @@
             </select>
           </div>
           <div class="muted">Sleeps when the room stays dark; wakes automatically when lights turn back on.</div>
+        </div>
+      </div>
+      <div class="sep">
+        <label class="line"><span>Night Shift</span><span class="muted" id="nsnote">evening warm tint</span></label>
+        <div class="switch">
+          <button id="ns-off" onclick="saveNightShift('off')">Off</button>
+          <button id="ns-schedule" onclick="saveNightShift('schedule')">Schedule</button>
+          <button id="ns-auto" onclick="saveNightShift('auto')">Auto (dim)</button>
+        </div>
+        <div id="nsopts" style="display:none;gap:8px">
+          <div class="switch">
+            <button id="nss-gentle" onclick="saveNightShift(null, 'gentle')">Gentle</button>
+            <button id="nss-warm" onclick="saveNightShift(null, 'warm')">Warm</button>
+            <button id="nss-candle" onclick="saveNightShift(null, 'candle')">Candle</button>
+          </div>
+          <div class="times" id="nssched" style="display:none">Warm from <input type="time" id="nsstart" value="20:00" onchange="saveNightShift()"> to <input type="time" id="nsend" value="07:00" onchange="saveNightShift()"></div>
+          <div id="nsauto" style="display:none">
+            <select id="nslux" onchange="saveNightShift()">
+              <option value="10">Starts below 10 lx (very dim)</option>
+              <option value="25">Starts below 25 lx (evening lamp)</option>
+              <option value="50">Starts below 50 lx (cozy indoor)</option>
+              <option value="100">Starts below 100 lx (overcast)</option>
+            </select>
+          </div>
         </div>
       </div>
     </section>
@@ -511,6 +569,21 @@
       </div>
     </details>
 
+    <details class="card fold" id="backupfold">
+      <summary><span>Backup &amp; Restore</span><span class="fold-r"><span class="muted">USB stick safety</span><span class="chev">▸</span></span></summary>
+      <div class="fold-body">
+        <div class="muted">Save your settings and uploaded photos to a single <code>.tar.gz</code> archive so moving to a fresh USB stick is one step.</div>
+        <div class="row2">
+          <button class="primary" onclick="downloadBackup(true)">Full backup</button>
+          <button onclick="downloadBackup(false)">Settings only</button>
+        </div>
+        <div class="sep">
+          <label class="file" style="display:block;width:100%">Restore from backup (.tar.gz)<input type="file" id="restorefile" accept=".tar.gz,.tgz,application/gzip,application/x-gzip" onchange="restoreBackup(this)"></label>
+          <div class="muted" id="backupmsg">Restores display settings, hidden items, and uploaded photos without changing your Wi-Fi.</div>
+        </div>
+      </div>
+    </details>
+
     <details class="card fold" id="namefold">
       <summary><span>Name</span><span class="fold-r"><span class="muted" id="namenow"></span><span class="chev">▸</span></span></summary>
       <div class="fold-body">
@@ -526,16 +599,25 @@
 <div id="upmodal" onclick="if (event.target === this) closeUploadModal()">
   <div class="modal-box">
     <div class="modal-head">
-      <img id="upmimg" alt="">
+      <div class="focal-wrap" id="upmfocal" onclick="pickModalFocal(event)" title="Tap to set focal point for Fill crop">
+        <img id="upmimg" alt="">
+        <span class="focal-dot" id="upmfdot"></span>
+      </div>
       <div style="display:grid;gap:8px">
         <button class="primary" onclick="showUploadNow()">Show on EO1 now</button>
         <button onclick="closeUploadModal()">Close</button>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span class="muted" id="upmflabel" style="font-size:12px">Tap photo for Fill focus</span>
+          <button style="min-height:30px;padding:3px 8px;font-size:12px" onclick="resetModalFocal()">Center</button>
+        </div>
       </div>
     </div>
     <label class="muted">Title</label>
     <input class="text-in" id="upmtitle" maxlength="80" placeholder="Artwork title">
-    <label class="muted">Subtitle / Artist / Year (shown on Museum placard)</label>
-    <input class="text-in" id="upmartist" maxlength="80" placeholder="Optional">
+    <div class="row2">
+      <div><label class="muted" style="display:block;margin-bottom:4px">Artist / Subtitle</label><input class="text-in" id="upmartist" maxlength="80" placeholder="Optional"></div>
+      <div><label class="muted" style="display:block;margin-bottom:4px">Date (EXIF)</label><input class="text-in" id="upmdate" maxlength="40" placeholder="e.g. Oct 2025"></div>
+    </div>
     <label class="muted" for="upmalbumsel">Album</label>
     <select id="upmalbumsel" onchange="onAlbumPick('upmalbum')"></select>
     <input class="text-in" id="upmalbumnew" maxlength="60" placeholder="New album name" style="display:none" autocomplete="off">
@@ -1005,6 +1087,48 @@ function saveDarkSleep(enable) {
   cmd('darkSleep', p);
 }
 function togglePin() { cmd('pin', {value: 'toggle'}); }
+function saveNightShift(mode, strength) {
+  const ns = st.nightShift || {};
+  const p = {
+    mode: mode || ns.mode || 'off',
+    strength: strength || ns.strength || 'warm',
+    start: $('nsstart').value || '20:00',
+    end: $('nsend').value || '07:00',
+    lux: $('nslux').value || '25',
+  };
+  cmd('nightShift', p);
+}
+function toggleWeather(enable) {
+  cmd('weather', {enabled: enable ? 'on' : 'off'});
+}
+function setWeatherUnit(unit) {
+  cmd('weather', {unit});
+}
+async function searchWeather() {
+  const q = ($('wxq').value || '').trim();
+  if (q.length < 2) { toast('Type a city name'); return; }
+  const btn = $('wxfind'); btn.disabled = true;
+  $('wxresults').innerHTML = '<div class="muted">Searching…</div>';
+  try {
+    const j = await call('weatherSearch', {q});
+    const list = j.results || [];
+    if (!list.length) {
+      $('wxresults').innerHTML = '<div class="muted">No matching places found</div>';
+    } else {
+      $('wxresults').innerHTML = list.map(r =>
+        `<button style="text-align:left;font-weight:500" onclick='pickWeather(${esc(JSON.stringify(r))})'>${esc(r.place)}</button>`
+      ).join('');
+    }
+  } catch (e) {
+    $('wxresults').innerHTML = `<div class="muted">${esc(e.message)}</div>`;
+  }
+  btn.disabled = false;
+}
+async function pickWeather(loc) {
+  $('wxresults').innerHTML = '';
+  $('wxq').value = '';
+  await cmd('weather', {enabled: 'on', place: loc.place, lat: String(loc.lat), lon: String(loc.lon)});
+}
 
 let editing = false;   // a time field or slider in use: do not overwrite it with the status
 document.addEventListener('focusin', e => { if (e.target.matches('input, select')) editing = true; });
@@ -1013,6 +1137,84 @@ let sliding = null;    // the slider under a finger (iOS does not focus range in
 document.addEventListener('pointerdown', e => { if (e.target.matches('input[type=range]')) sliding = e.target; }, true);
 document.addEventListener('pointerup', () => { setTimeout(() => { sliding = null; }, 500); }, true);
 document.addEventListener('pointercancel', () => { setTimeout(() => { sliding = null; }, 500); }, true);
+
+const _MON = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function formatExifDate(raw) {
+  const m = String(raw || '').match(/(\d{4})[:\-](\d{2})[:\-](\d{2})/);
+  if (!m) return '';
+  const yr = +m[1], mo = +m[2];
+  return (yr >= 1970 && yr <= 2100 && mo >= 1 && mo <= 12) ? `${_MON[mo]} ${yr}` : '';
+}
+async function readExifDate(file) {
+  // Parse JPEG APP1 EXIF DateTimeOriginal/DateTime before canvas re-encoding strips EXIF headers.
+  try {
+    const buf = await file.slice(0, 131072).arrayBuffer();
+    const dv = new DataView(buf);
+    if (dv.byteLength < 12 || dv.getUint16(0) !== 0xFFD8) return '';
+    let off = 2;
+    while (off + 4 <= dv.byteLength) {
+      const marker = dv.getUint16(off); off += 2;
+      if (marker === 0xFFDA || marker === 0xFFD9) break;
+      const len = dv.getUint16(off);
+      if (len < 2 || off + len > dv.byteLength) break;
+      if (marker === 0xFFE1 && len > 16 && dv.getUint32(off + 2) === 0x45786966 && dv.getUint16(off + 6) === 0) {
+        const tiff = off + 8;
+        const le = dv.getUint16(tiff) === 0x4949;
+        const u16 = p => dv.getUint16(p, le), u32 = p => dv.getUint32(p, le);
+        const readStr = (p, cnt) => {
+          if (p < 0 || p + cnt > dv.byteLength) return '';
+          let s = '';
+          for (let i = 0; i < cnt && dv.getUint8(p + i); i++) s += String.fromCharCode(dv.getUint8(p + i));
+          return s;
+        };
+        const scanIfd = (ifdOff) => {
+          const base = tiff + ifdOff;
+          if (base + 2 > dv.byteLength) return {};
+          const n = u16(base);
+          const out = {};
+          for (let i = 0; i < n; i++) {
+            const e = base + 2 + i * 12;
+            if (e + 12 > dv.byteLength) break;
+            const tag = u16(e), cnt = u32(e + 4);
+            if (tag === 0x8769) out.exifOff = u32(e + 8);
+            if ((tag === 0x9003 || tag === 0x9004 || tag === 0x0132) && cnt >= 10 && cnt <= 32) {
+              out[tag] = readStr(tiff + u32(e + 8), cnt);
+            }
+          }
+          return out;
+        };
+        const ifd0 = scanIfd(u32(tiff + 4));
+        const sub = ifd0.exifOff ? scanIfd(ifd0.exifOff) : {};
+        return formatExifDate(sub[0x9003] || sub[0x9004] || ifd0[0x0132] || '');
+      }
+      off += len;
+    }
+  } catch (e) {}
+  return '';
+}
+
+async function captureVideoPoster(file) {
+  return new Promise(res => {
+    const v = document.createElement('video'), url = URL.createObjectURL(file);
+    let done = false;
+    const finish = (val) => { if (done) return; done = true; URL.revokeObjectURL(url); res(val); };
+    const timer = setTimeout(() => finish({blob: null, w: 0, h: 0}), 5000);
+    v.muted = true; v.playsInline = true; v.preload = 'metadata';
+    v.onloadeddata = () => {
+      try {
+        const w = v.videoWidth || 0, h = v.videoHeight || 0;
+        const s = w && h ? Math.min(1, 1920 / Math.max(w, h)) : 1;
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round((w || 1080) * s));
+        cv.height = Math.max(1, Math.round((h || 1920) * s));
+        cv.getContext('2d').drawImage(v, 0, 0, cv.width, cv.height);
+        cv.toBlob(blob => { clearTimeout(timer); finish({blob, w, h}); }, 'image/jpeg', 0.92);
+      } catch (e) { clearTimeout(timer); finish({blob: null, w: 0, h: 0}); }
+    };
+    v.onerror = () => { clearTimeout(timer); finish({blob: null, w: 0, h: 0}); };
+    v.src = url;
+  });
+}
 
 async function prepareUploadImage(file) {
   // Pre-resize and convert WebP/PNG/AVIF/Safari-HEIC to JPEG in the browser for fast Wi-Fi upload.
@@ -1103,14 +1305,29 @@ async function upload(files, input) {
   let i = 0, ok = 0;
   for (const f of list) {
     i++;
+    const isVid = (f.type || '').startsWith('video/') || /\.(mp4|mov|m4v)$/i.test(f.name || '');
     stat.textContent = `Preparing ${i}/${list.length}: ${f.name}…`;
     bar.style.width = Math.max(6, Math.round(((i - 0.6) / list.length) * 100)) + '%';
-    const body = await prepareUploadImage(f);
+    const qs = {token: T, name: f.name};
+    if (alb) qs.album = alb;
+    let body;
+    if (isVid) {
+      const cap = await captureVideoPoster(f);
+      if (cap.w && cap.h && !(cap.w === 1920 && cap.h === 1080)) {
+        toast('Note: EO1 plays 1920×1080 H.264 MP4 natively (other sizes show poster; eo1-send converts automatically)');
+      }
+      const fd = new FormData();
+      fd.append('file', f, f.name);
+      if (cap.blob) fd.append('poster', cap.blob, 'poster.jpg');
+      body = fd;
+    } else {
+      const exifDate = await readExifDate(f);
+      if (exifDate) qs.date = exifDate;
+      body = await prepareUploadImage(f);
+    }
     stat.textContent = `Uploading ${i}/${list.length}: ${f.name}…`;
     bar.style.width = Math.max(10, Math.round(((i - 0.2) / list.length) * 100)) + '%';
     try {
-      const qs = {token: T, name: f.name};
-      if (alb) qs.album = alb;
       const r = await fetch('/upload?' + new URLSearchParams(qs), {method: 'POST', body});
       const j = await r.json();
       if (r.ok) ok++; else toast(j.statustext || 'Upload failed');
@@ -1118,8 +1335,8 @@ async function upload(files, input) {
     bar.style.width = Math.round((i / list.length) * 100) + '%';
   }
   stat.textContent = ok === list.length
-    ? `Added ${ok} ${ok === 1 ? 'picture' : 'pictures'}` + (alb ? ` to "${alb}"` : '')
-    : `Added ${ok} of ${list.length} pictures`;
+    ? `Added ${ok} ${ok === 1 ? 'item' : 'items'}` + (alb ? ` to "${alb}"` : '')
+    : `Added ${ok} of ${list.length} items`;
   setTimeout(() => { prog.style.display = 'none'; bar.style.width = '0%'; }, 1600);
   if (input) { input.disabled = false; input.value = ''; }
   if (ok && alb && !customAlbums.includes(alb)) { syncAlbumSelects([...customAlbums, alb]); setAlbumPick('upalbum', alb); }
@@ -1134,11 +1351,27 @@ if (dz) {
   dz.addEventListener('drop', e => { if (e.dataTransfer && e.dataTransfer.files) upload(e.dataTransfer.files, $('upfile')); });
 }
 
-let modalUpId = null, modalFit = 'auto';
+let modalUpId = null, modalFit = 'auto', modalFocal = [0.5, 0.5];
 function pickModalFit(ft) {
   modalFit = ft;
   for (const k of ['auto', 'contain', 'cover']) $('upmfit-' + k).classList.toggle('on', k === ft);
 }
+function renderModalFocal() {
+  const [fx, fy] = modalFocal;
+  $('upmfdot').style.left = (fx * 100).toFixed(1) + '%';
+  $('upmfdot').style.top = (fy * 100).toFixed(1) + '%';
+  const centered = Math.abs(fx - 0.5) < 0.01 && Math.abs(fy - 0.5) < 0.01;
+  $('upmflabel').textContent = centered ? 'Fill focus: center' : `Fill focus: ${Math.round(fx * 100)}%, ${Math.round(fy * 100)}%`;
+}
+function pickModalFocal(ev) {
+  const box = $('upmfocal').getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  const fx = Math.max(0, Math.min(1, (ev.clientX - box.left) / box.width));
+  const fy = Math.max(0, Math.min(1, (ev.clientY - box.top) / box.height));
+  modalFocal = [Math.round(fx * 1000) / 1000, Math.round(fy * 1000) / 1000];
+  renderModalFocal();
+}
+function resetModalFocal() { modalFocal = [0.5, 0.5]; renderModalFocal(); }
 function openUploadModal(id) {
   const u = (st.uploads || []).find(x => x.id === id);
   if (!u) return;
@@ -1146,8 +1379,11 @@ function openUploadModal(id) {
   $('upmimg').src = '/?' + new URLSearchParams({cmd: 'uploadThumb', id, token: T});
   $('upmtitle').value = u.title || '';
   $('upmartist').value = u.artist || '';
+  $('upmdate').value = u.date || '';
   setAlbumPick('upmalbum', u.album || '');
   pickModalFit(u.fit || 'auto');
+  modalFocal = (Array.isArray(u.focal) && u.focal.length === 2) ? [Number(u.focal[0]), Number(u.focal[1])] : [0.5, 0.5];
+  renderModalFocal();
   const isHid = (st.hidden || []).some(h => h.id === 'local-up-' + id);
   $('upmhide').textContent = isHid ? 'Show again' : 'Hide';
   $('upmodal').classList.add('open');
@@ -1163,13 +1399,18 @@ async function saveUploadModal() {
   if (!modalUpId) return;
   const picked = readAlbumPick('upmalbum');
   if (!picked.ok) { toast('Type a name for the new album'); $('upmalbumnew').focus(); return; }
-  await cmd('updateUpload', {
+  const centered = Math.abs(modalFocal[0] - 0.5) < 0.002 && Math.abs(modalFocal[1] - 0.5) < 0.002;
+  const params = {
     id: modalUpId,
     title: $('upmtitle').value,
     artist: $('upmartist').value,
+    date: $('upmdate').value,
     album: picked.value,
     fit: modalFit,
-  });
+  };
+  if (centered) params.resetFocal = '1';
+  else { params.fx = String(modalFocal[0]); params.fy = String(modalFocal[1]); }
+  await cmd('updateUpload', params);
   closeUploadModal();
 }
 async function toggleUploadHide() {
@@ -1180,13 +1421,13 @@ async function toggleUploadHide() {
   closeUploadModal();
 }
 async function delUploadModal() {
-  if (!modalUpId || !confirm('Remove this picture from EO1?')) return;
+  if (!modalUpId || !confirm('Remove this item from EO1?')) return;
   const id = modalUpId;
   closeUploadModal();
   await cmd('deleteUpload', {id});
 }
 
-let upFilter = '__all__', upSelecting = false, upSelected = new Set(), lastUpFilterKey = '';
+let upFilter = '__all__', upSelecting = false, upReordering = false, upSelected = new Set(), lastUpFilterKey = '';
 function upAlbumName(u) { return (u && u.album) ? u.album : 'Your pictures'; }
 function visibleUploads() {
   const ups = st.uploads || [];
@@ -1194,13 +1435,38 @@ function visibleUploads() {
 }
 function setUpFilter(v) { upFilter = v || '__all__'; render(); }
 function onThumbClick(id) {
+  if (upReordering) return;
   if (upSelecting) togglePickUpload(id); else openUploadModal(id);
+}
+async function renameSelectedAlbum() {
+  if (upFilter === '__all__' || upFilter === 'Your pictures') return;
+  const next = prompt(`Rename album "${upFilter}" to:`, upFilter);
+  if (!next || !next.trim() || next.trim() === upFilter) return;
+  const r = await cmd('renameAlbum', {old: upFilter, new: next.trim()});
+  if (r && r.status === 'OK') upFilter = next.trim();
+}
+function toggleUpReorder() {
+  upReordering = !upReordering;
+  if (upReordering) { upSelecting = false; upSelected.clear(); }
+  lastUploadsKey = '';
+  render();
+}
+async function moveUploadOrder(id, delta, ev) {
+  if (ev) ev.stopPropagation();
+  const list = visibleUploads().map(u => u.id);
+  const idx = list.indexOf(id);
+  const dst = idx + delta;
+  if (idx < 0 || dst < 0 || dst >= list.length) return;
+  [list[idx], list[dst]] = [list[dst], list[idx]];
+  await cmd('reorderUploads', {order: JSON.stringify(list)});
 }
 function syncUploadSelection() {
   const ups = st.uploads || [];
   $('upbulk').style.display = ups.length && upSelecting ? 'grid' : 'none';
   $('upselbtn').textContent = upSelecting ? 'Done' : 'Select';
   $('upselbtn').classList.toggle('on', upSelecting);
+  $('upordbtn').textContent = upReordering ? 'Done' : 'Order';
+  $('upordbtn').classList.toggle('on', upReordering);
   $('upselcount').textContent = upSelected.size + ' selected';
   const grid = $('uploads');
   grid.classList.toggle('selecting', upSelecting);
@@ -1213,8 +1479,9 @@ function syncUploadSelection() {
 }
 function toggleUpSelect() {
   upSelecting = !upSelecting;
-  if (!upSelecting) upSelected.clear();
-  syncUploadSelection();
+  if (upSelecting) { upReordering = false; lastUploadsKey = ''; }
+  else upSelected.clear();
+  render();
 }
 function togglePickUpload(id) {
   if (upSelected.has(id)) upSelected.delete(id); else upSelected.add(id);
@@ -1305,6 +1572,7 @@ function render() {
   const upAlbs = Object.keys(albCounts).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
   if (upFilter !== '__all__' && !albCounts[upFilter]) upFilter = '__all__';
   $('uptools').style.display = ups.length ? 'flex' : 'none';
+  $('uprenamebtn').style.display = (upFilter !== '__all__' && upFilter !== 'Your pictures') ? '' : 'none';
   $('upbulk').style.display = ups.length && upSelecting ? 'grid' : 'none';
   $('upselbtn').textContent = upSelecting ? 'Done' : 'Select';
   $('upselbtn').classList.toggle('on', upSelecting);
@@ -1317,24 +1585,35 @@ function render() {
     $('upfilter').value = upFilter;
   }
   const shownUps = visibleUploads();
+  $('upordbtn').style.display = shownUps.length >= 2 ? '' : 'none';
   $('upcount').textContent = ups.length
-    ? (upFilter === '__all__' ? `${ups.length} ${ups.length === 1 ? 'picture' : 'pictures'}` : `${shownUps.length} of ${ups.length}`)
+    ? (upFilter === '__all__' ? `${ups.length} ${ups.length === 1 ? 'item' : 'items'}` : `${shownUps.length} of ${ups.length}`)
     : '';
   const albNames = [...new Set([...(st.albums || []).map(a => a.key), ...upAlbs].filter(Boolean))];
   syncAlbumSelects(albNames);
   const uploadsKey = JSON.stringify([
-    shownUps.map(u => [u.id, u.title, u.album, u.artist, u.fit]),
+    shownUps.map(u => [u.id, u.title, u.album, u.artist, u.date, u.fit, u.focal, u.type]),
     [...hiddenIds],
+    upReordering,
   ]);
   if (uploadsKey !== lastUploadsKey) {
     lastUploadsKey = uploadsKey;
     const tokQ = encodeURIComponent(T);
-    $('uploads').innerHTML = shownUps.slice().reverse().map(u => {
+    const displayList = upReordering ? shownUps : shownUps.slice().reverse();
+    $('uploads').innerHTML = displayList.map((u, idx) => {
       const idQ = encodeURIComponent(u.id), idJs = esc(JSON.stringify(u.id));
       const isHid = hiddenIds.has('local-up-' + u.id);
       const cap = esc(u.title || '');
+      const ord = upReordering
+        ? `<div class="ord-bar">`
+          + `<button${idx === 0 ? ' disabled' : ''} onclick='moveUploadOrder(${idJs}, -1, event)'>◀</button>`
+          + `<button${idx === displayList.length - 1 ? ' disabled' : ''} onclick='moveUploadOrder(${idJs}, 1, event)'>▶</button>`
+          + `</div>`
+        : '';
+      const vid = !upReordering && u.type === 'video' ? '<span class="vid-tag">▶</span>' : '';
       return `<div class="thumb${isHid ? ' is-hidden' : ''}" data-id="${esc(u.id)}" onclick='onThumbClick(${idJs})' title="${cap}">`
         + `<img loading="lazy" src="/?cmd=uploadThumb&id=${idQ}&token=${tokQ}" alt="">`
+        + ord + vid
         + `<span class="sel-dot"></span>`
         + (isHid ? '<span class="hidden-tag">hidden</span>' : `<span class="up-cap">${cap}</span>`)
         + `</div>`;
@@ -1346,8 +1625,30 @@ function render() {
   for (const s2 of ['caption', 'placard']) $('style-' + s2).classList.toggle('on', (st.titleStyle || 'caption') === s2);
   const clk = st.clock || 'off';
   for (const c2 of ['off', 'top-right', 'bottom-right']) $('clock-' + c2).classList.toggle('on', clk === c2);
-  $('clock24row').style.display = clk === 'off' ? 'none' : '';
+  $('clockopts').style.display = clk === 'off' ? 'none' : 'grid';
   $('c24-on').classList.toggle('on', !!st.clock24h); $('c24-off').classList.toggle('on', !st.clock24h);
+  $('cdate-on').classList.toggle('on', !!st.clockDate); $('cdate-off').classList.toggle('on', !st.clockDate);
+  const wx = st.weather || {};
+  $('cwx-on').classList.toggle('on', !!wx.enabled); $('cwx-off').classList.toggle('on', !wx.enabled);
+  $('cwxopts').style.display = wx.enabled ? 'grid' : 'none';
+  $('wxu-f').classList.toggle('on', (wx.unit || 'f') !== 'c'); $('wxu-c').classList.toggle('on', wx.unit === 'c');
+  $('wxnow').textContent = wx.place
+    ? (wx.current && wx.current.text ? `${wx.place} · ${wx.current.text}` : `${wx.place} (fetching…)`)
+    : 'Search your city below to show local temperature next to the clock.';
+  const ns = st.nightShift || {mode: 'off', strength: 'warm', start: '20:00', end: '07:00', lux: 25};
+  const nsm = ns.mode || 'off';
+  for (const m2 of ['off', 'schedule', 'auto']) $('ns-' + m2).classList.toggle('on', nsm === m2);
+  $('nsopts').style.display = nsm === 'off' ? 'none' : 'grid';
+  $('nssched').style.display = nsm === 'schedule' ? 'flex' : 'none';
+  $('nsauto').style.display = nsm === 'auto' ? '' : 'none';
+  for (const s3 of ['gentle', 'warm', 'candle']) $('nss-' + s3).classList.toggle('on', (ns.strength || 'warm') === s3);
+  $('nsnote').textContent = nsm === 'schedule' ? `${ns.start || '20:00'}–${ns.end || '07:00'}`
+    : nsm === 'auto' ? `below ${ns.lux || 25} lx` : 'evening warm tint';
+  if (!editing) {
+    if (ns.start) $('nsstart').value = ns.start;
+    if (ns.end) $('nsend').value = ns.end;
+    if (ns.lux != null) $('nslux').value = String(ns.lux);
+  }
   const rot = st.rotate == null ? 90 : Number(st.rotate);
   const land = rot === 0 || rot === 180;
   document.body.classList.toggle('landscape', land);
@@ -1355,7 +1656,7 @@ function render() {
   for (const r of [90, 270, 0, 180]) $('rot-' + r).classList.toggle('on', rot === r);
   $('rotnote').textContent = land ? '1920×1080 horizontal' : '1080×1920 vertical';
   $('framenote').textContent = land ? "when a picture doesn't match 16:9" : "when a picture doesn't match 9:16";
-  for (const e of ['blur', 'mat', 'black', 'fill']) $('edges-' + e).classList.toggle('on', (st.edges || 'blur') === e);
+  for (const e of ['blur', 'mat', 'paper', 'black', 'fill']) $('edges-' + e).classList.toggle('on', (st.edges || 'blur') === e);
   for (const f of ['sans', 'eo', 'serif']) $('font-' + f).classList.toggle('on', (st.titleFont || 'sans') === f);
   const hid = st.hidden || [];
   $('hidebtn').style.display = String((st.showing || {}).id || '').startsWith('local-') ? '' : 'none';
@@ -1466,6 +1767,55 @@ function openBig() {
 function closeBig() { $('big').classList.remove('open'); clearInterval(bigTimer); bigTimer = null; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeBig(); closeUploadModal(); } });
 function tick() { $('clock').textContent = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
+function downloadBackup(withPhotos) {
+  const url = '/?' + new URLSearchParams({cmd: 'backup', photos: withPhotos ? '1' : '0', token: T});
+  $('backupmsg').textContent = withPhotos ? 'Preparing full backup download…' : 'Preparing settings backup download…';
+  location.href = url;
+}
+async function restoreBackup(input) {
+  const f = input && input.files && input.files[0];
+  if (!f) return;
+  if (!confirm(`Restore from "${f.name}"? This replaces your current display settings and uploaded photos index.`)) {
+    input.value = '';
+    return;
+  }
+  input.disabled = true;
+  $('backupmsg').textContent = `Restoring ${f.name}…`;
+  try {
+    const r = await fetch('/restore?' + new URLSearchParams({token: T}), {method: 'POST', body: f});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.statustext || ('HTTP ' + r.status));
+    $('backupmsg').textContent = j.statustext || 'Backup restored';
+    toast(j.statustext || 'Backup restored');
+    refresh(true);
+  } catch (e) {
+    $('backupmsg').textContent = 'Restore failed: ' + e.message;
+    toast('Restore failed: ' + e.message);
+  }
+  input.disabled = false;
+  input.value = '';
+}
+// Same-origin cookie + PWA service worker for Android "Share -> EO1" Web Share Target
+try { document.cookie = 'eo1_token=' + encodeURIComponent(T) + '; Path=/; SameSite=Lax; Max-Age=31536000'; } catch (e) {}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').then(reg => {
+    const sw = reg.active || reg.waiting || reg.installing;
+    if (sw) sw.postMessage({type: 'set-token', token: T});
+    navigator.serviceWorker.ready.then(r => { if (r.active) r.active.postMessage({type: 'set-token', token: T}); }).catch(() => {});
+  }).catch(() => {});
+}
+(function handleShareReturn() {
+  const sp = new URLSearchParams(location.search);
+  const n = sp.get('shared'), err = sp.get('shareErr');
+  if (!n && !err) return;
+  if (n) {
+    setTab('photos');
+    toast(`Added ${n} ${Number(n) === 1 ? 'item' : 'items'} from Share`);
+  } else if (err) {
+    toast(err);
+  }
+  history.replaceState(null, '', location.pathname + location.hash);
+})();
 // the phone knows the time even without internet: the frame takes it if it has none
 call('setTime', {value: Date.now(), tz: Intl.DateTimeFormat().resolvedOptions().timeZone || ''}).catch(() => {});
 refresh(false, true); tick();

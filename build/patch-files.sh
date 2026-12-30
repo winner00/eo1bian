@@ -22,7 +22,7 @@ etc/systemd/system/wpa_supplicant@wlan0.service.d/eo1.conf etc/systemd/system/sy
 etc/systemd/network/10-wlan0.network
 etc/systemd/system.conf.d/eo1-watchdog.conf
 etc/NetworkManager/conf.d/eo1.conf etc/modules-load.d/eo1.conf etc/udev/rules.d/80-eo1-wifi.rules
-usr/share/eo1/boot.html usr/share/eo1/control.html usr/share/eo1/manifest.webmanifest usr/share/eo1/icon.svg usr/share/eo1/icon.png usr/share/eo1/eo1bian-main.png
+usr/share/eo1/boot.html usr/share/eo1/control.html usr/share/eo1/manifest.webmanifest usr/share/eo1/sw.js usr/share/eo1/icon.svg usr/share/eo1/icon.png usr/share/eo1/eo1bian-main.png
 usr/share/fonts/truetype/eo1bian/Inter-Medium.ttf usr/share/fonts/truetype/eo1bian/Jost-Medium.ttf
 usr/share/fonts/truetype/eo1bian/Fraunces-Soft.ttf usr/share/fonts/truetype/eo1bian/coverage.json
 usr/share/fonts/truetype/eo1bian/preview-Inter-Medium.ttf usr/share/fonts/truetype/eo1bian/preview-Jost-Medium.ttf usr/share/fonts/truetype/eo1bian/preview-Fraunces-Soft.ttf

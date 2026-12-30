@@ -341,16 +341,28 @@ def _in_schedule_off():
         return False
 
 
+LUX_FILE = "/run/eo1-lux"
+
+
 def auto_thread():
     """Every half second: lux -> target level + dark-room auto-sleep; backlight ramps one step per 55 ms."""
     sensor, target, cur = None, None, None
     last_sched_check = 0.0
+    last_lux_written = None
     sched_off = False
     while True:
         try:
             if sensor is None:
                 sensor = LightSensor()
             AUTO["lux"] = round(sensor.lux(), 1)
+            if last_lux_written is None or abs(AUTO["lux"] - last_lux_written) >= 0.5:
+                try:
+                    with open(LUX_FILE + ".tmp", "w") as lf:
+                        lf.write(str(AUTO["lux"]))
+                    os.replace(LUX_FILE + ".tmp", LUX_FILE)
+                    last_lux_written = AUTO["lux"]
+                except OSError:
+                    pass
         except OSError:
             if sensor:
                 sensor.close()
@@ -411,12 +423,117 @@ def auto_thread():
         time.sleep(max(0.0, end - time.monotonic()))
 
 
+# ------------------------------------------------------------------ optional local weather (Open-Meteo, cached in RAM)
+WEATHER_FILE = "/run/eo1-weather.json"
+WEATHER_NOW = threading.Event()
+WEATHER_TTL = 1800                               # refresh at most every 30 min (~180 B gzipped)
+_WMO_LABELS = {
+    0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Cloudy",
+    45: "Fog", 48: "Fog",
+    51: "Drizzle", 53: "Drizzle", 55: "Drizzle", 56: "Freezing drizzle", 57: "Freezing drizzle",
+    61: "Rain", 63: "Rain", 65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain",
+    71: "Snow", 73: "Snow", 75: "Heavy snow", 77: "Snow",
+    80: "Showers", 81: "Showers", 82: "Heavy showers",
+    85: "Snow showers", 86: "Snow showers",
+    95: "Storm", 96: "Storm", 99: "Storm",
+}
+
+
+def _http_get_json(url, timeout=8):
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "eo1bian/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
+
+
+def read_weather_cache():
+    try:
+        return json.load(open(WEATHER_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def fetch_weather(lat, lon, unit="f"):
+    """Fetch current temp + WMO condition from Open-Meteo and cache to /run/eo1-weather.json."""
+    u = "celsius" if str(unit).lower().startswith("c") else "fahrenheit"
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        + urllib.parse.urlencode({
+            "latitude": "%.4f" % float(lat),
+            "longitude": "%.4f" % float(lon),
+            "current": "temperature_2m,weather_code",
+            "temperature_unit": u,
+        })
+    )
+    data = _http_get_json(url, timeout=8)
+    cur = data.get("current") or {}
+    temp = cur.get("temperature_2m")
+    code = int(cur.get("weather_code") or 0)
+    if temp is None:
+        raise RuntimeError("no weather data returned")
+    t_round = int(round(float(temp)))
+    label = _WMO_LABELS.get(code, "")
+    deg = "°C" if u == "celsius" else "°"
+    text = ("%d%s %s" % (t_round, deg, label)).strip()
+    out = {"temp": t_round, "unit": "c" if u == "celsius" else "f", "code": code,
+           "label": label, "text": text, "at": int(time.time())}
+    try:
+        with open(WEATHER_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(out, f)
+        os.replace(WEATHER_FILE + ".tmp", WEATHER_FILE)
+    except OSError:
+        pass
+    return out
+
+
+def weather_search(query):
+    """Look up city coordinates via Open-Meteo Geocoding API (free, no key)."""
+    q = _clean_text(query, 80)
+    if len(q) < 2:
+        return []
+    url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode(
+        {"name": q, "count": 5, "language": "en", "format": "json"}
+    )
+    data = _http_get_json(url, timeout=8)
+    out = []
+    for r in data.get("results") or []:
+        if "latitude" not in r or "longitude" not in r:
+            continue
+        parts = [p for p in (r.get("name"), r.get("admin1"), r.get("country_code")) if p]
+        out.append({
+            "place": ", ".join(parts)[:80],
+            "lat": round(float(r["latitude"]), 4),
+            "lon": round(float(r["longitude"]), 4),
+        })
+    return out
+
+
+def weather_thread():
+    """Refresh /run/eo1-weather.json every 30 min when corner-clock weather is enabled."""
+    while True:
+        try:
+            wx = load_settings().get("weather") or {}
+            if wx.get("enabled") and wx.get("lat") is not None and wx.get("lon") is not None:
+                cur = read_weather_cache() or {}
+                age = time.time() - float(cur.get("at") or 0)
+                if age >= WEATHER_TTL or cur.get("unit") != wx.get("unit", "f"):
+                    fetch_weather(wx["lat"], wx["lon"], wx.get("unit", "f"))
+                    player_local_cmd("refresh")
+        except Exception:  # noqa: BLE001 - offline or transient API failure
+            pass
+        WEATHER_NOW.wait(60)
+        WEATHER_NOW.clear()
+
+
 # ------------------------------------------------------------------ the frame's own control page and uploads
 CONTROL_PAGE = "/usr/share/eo1/control.html"
 SETUP_PAGE = "/usr/share/eo1/setup.html"         # Wi-Fi setup from a phone on the EO1's own network
 PC_PAGE = "/usr/share/eo1/pc.html"               # "connect a computer": open eo1.local, type the 4-digit code
 PAGE_FILES = {                                   # the control page as an app on the phone's home screen
     "/manifest.webmanifest": ("/usr/share/eo1/manifest.webmanifest", "application/manifest+json"),
+    "/sw.js": ("/usr/share/eo1/sw.js", "application/javascript; charset=utf-8"),
     "/icon.svg": ("/usr/share/eo1/icon.svg", "image/svg+xml"),
     "/icon.png": ("/usr/share/eo1/icon.png", "image/png"),
 }
@@ -641,23 +758,231 @@ def _clean_fit(v):
     return v if v in ("auto", "contain", "cover") else "auto"
 
 
-def save_upload(data, name, album="", artist="", fit="auto", title=""):
-    """A picture from the phone -> sized cleanly for both Fit and Fill (up to 2560x1920), stored on the
-    gallery partition. Returns the new entry."""
+def _clean_focal(fx, fy):
+    """Parse normalized focal point (fx, fy) in [0..1]. Returns [fx, fy] or None if invalid/center."""
+    try:
+        x = round(max(0.0, min(1.0, float(fx))), 3)
+        y = round(max(0.0, min(1.0, float(fy))), 3)
+    except (TypeError, ValueError):
+        return None
+    if abs(x - 0.5) < 0.002 and abs(y - 0.5) < 0.002:
+        return None
+    return [x, y]
+
+
+_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_exif_date(raw):
+    """Convert EXIF timestamp ('YYYY:MM:DD HH:MM:SS' or 'YYYY-MM-DD...') to short 'Mon YYYY'."""
+    m = re.match(r"\s*(\d{4})[:\-](\d{2})[:\-](\d{2})", str(raw or ""))
+    if not m:
+        return ""
+    yr, mo = int(m.group(1)), int(m.group(2))
+    if not (1970 <= yr <= 2100 and 1 <= mo <= 12):
+        return ""
+    return "%s %d" % (_MONTHS[mo], yr)
+
+
+def _extract_exif_date(im):
+    """Read capture date from Pillow image EXIF (DateTimeOriginal / DateTimeDigitized / DateTime)."""
+    try:
+        exif = im.getexif()
+        if not exif:
+            return ""
+        # Check ExifIFD (0x8769) first for DateTimeOriginal (36867) / DateTimeDigitized (36868)
+        sub = exif.get_ifd(0x8769) if hasattr(exif, "get_ifd") else {}
+        for tag in (36867, 36868):
+            val = sub.get(tag) if isinstance(sub, dict) else None
+            if val:
+                d = _format_exif_date(val)
+                if d:
+                    return d
+        for tag in (36867, 36868, 306):
+            val = exif.get(tag)
+            if val:
+                d = _format_exif_date(val)
+                if d:
+                    return d
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _mp4_info(data):
+    """Lightweight pure-Python MP4 inspector: returns {'valid': bool, 'h264': bool, 'width': int, 'height': int}."""
+    info = {"valid": False, "h264": False, "width": 0, "height": 0}
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 16 or data[4:8] != b"ftyp":
+        return info
+    info["valid"] = True
+    # Check for H.264 sample entry (avc1/avc3/avcC) and extract visual dimensions from tkhd/avc1
+    info["h264"] = (b"avc1" in data or b"avc3" in data or b"avcC" in data)
+    # Parse video sample entry (avc1/avc3) width & height (at offset +32/+34 inside sample entry box)
+    for tag in (b"avc1", b"avc3"):
+        idx = data.find(tag)
+        if idx >= 4 and idx + 36 <= len(data):
+            w = int.from_bytes(data[idx + 28:idx + 30], "big")
+            h = int.from_bytes(data[idx + 30:idx + 32], "big")
+            if 16 <= w <= 8192 and 16 <= h <= 8192:
+                info["width"], info["height"] = w, h
+                break
+    return info
+
+
+def _extract_motion_mp4(data):
+    """Extract appended MP4 video bytes from a Pixel Motion Photo / MicroVideo JPEG, or None."""
+    if not isinstance(data, (bytes, bytearray)) or not data.startswith(b"\xff\xd8"):
+        return None
+    # Pixel Motion Photos append an MP4 starting with a 4-byte size + b'ftyp' after the JPEG EOI
+    pos = data.find(b"ftyp", 32)
+    while pos != -1:
+        start = pos - 4
+        if start > 64:
+            box_sz = int.from_bytes(data[start:pos], "big")
+            if 16 <= box_sz <= 128 and start + box_sz <= len(data):
+                return bytes(data[start:])
+        pos = data.find(b"ftyp", pos + 4)
+    return None
+
+
+def _parse_multipart(content_type, body):
+    """Parse multipart/form-data without deprecated cgi module. Returns (fields_dict, files_list[(field, filename, ctype, data)])."""
+    from email.parser import BytesParser
+    from email.policy import default as email_default
+    fields = {}
+    files = []
+    if not content_type or "multipart/form-data" not in content_type.lower():
+        return fields, files
+    header = ("Content-Type: %s\r\nMIME-Version: 1.0\r\n\r\n" % content_type).encode("latin-1", "replace")
+    msg = BytesParser(policy=email_default).parsebytes(header + body)
+    if not msg.is_multipart():
+        return fields, files
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        fname = part.get_filename()
+        payload = part.get_payload(decode=True) or b""
+        if fname is not None:
+            files.append((name, fname, part.get_content_type() or "application/octet-stream", payload))
+        else:
+            fields[name] = payload.decode("utf-8", "replace")
+    return fields, files
+
+
+def _write_atomic(path, data):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _save_poster_jpeg(poster_bytes, dst_path):
+    """Save a poster image (from uploaded poster bytes or a dark fallback card) as full-quality JPEG."""
+    from PIL import Image, ImageOps
+    im = None
+    if poster_bytes:
+        try:
+            im = Image.open(io.BytesIO(poster_bytes))
+            im = ImageOps.exif_transpose(im) or im
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGB", im.size, (0, 0, 0))
+                bg.paste(im, mask=im.getchannel("A"))
+                im = bg
+            im = im.convert("RGB")
+            w, h = im.size
+            s = min(2560 / max(w, h), 1920 / min(w, h))
+            if s < 1:
+                im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
+        except Exception:  # noqa: BLE001
+            im = None
+    if im is None:
+        im = Image.new("RGB", (1080, 1920), (20, 17, 15))
+    tmp = dst_path + ".tmp"
+    try:
+        im.save(tmp, "JPEG", quality=92, subsampling=0, optimize=True)
+        with open(tmp, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_upload(data, name, album="", artist="", fit="auto", title="", date="", focal=None, poster=None):
+    """A picture (or H.264 MP4 video / Pixel Motion Photo) from the phone or Mac -> stored on the
+    gallery partition at full Q92 4:4:4 quality. Returns the new entry."""
     from PIL import Image, ImageOps, UnidentifiedImageError
     if not os.path.ismount("/media/eo1gallery"):
         raise RuntimeError("the gallery storage is not mounted")
     if os.statvfs("/media/eo1gallery").f_bavail * os.statvfs("/media/eo1gallery").f_frsize < 10 * 1024 * 1024:
         raise RuntimeError("not enough free space on gallery storage")
     os.makedirs(UPLOADS, exist_ok=True)
+    ext = os.path.splitext(name or "")[1].lower()
+    is_video_upload = ext in (".mp4", ".mov", ".m4v") or (len(data) >= 12 and data[4:8] == b"ftyp")
+    clean_title = _clean_text(title, 80) or _clean_text(
+        os.path.splitext(os.path.basename(name or ""))[0].replace("_", " "), 80
+    ) or ("Video clip" if is_video_upload else "From your phone")
+    clean_album = _clean_text(album, 60)
+    clean_artist = _clean_text(artist, 80)
+    clean_date = _clean_text(date, 40)
+    clean_fit = _clean_fit(fit)
+    clean_focal = _clean_focal(focal[0], focal[1]) if isinstance(focal, (list, tuple)) and len(focal) == 2 else None
+
+    if is_video_upload:
+        mp4 = _mp4_info(data)
+        if not mp4["valid"]:
+            raise RuntimeError("unsupported video format — upload an H.264 MP4 file")
+        with UPLOAD_DECODE_LOCK, UPLOADS_LOCK:
+            uid = "%d" % int(time.time() * 1000)
+            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")) or os.path.exists(os.path.join(UPLOADS, uid + ".mp4")):
+                uid = "%d" % (int(uid) + 1)
+            _write_atomic(os.path.join(UPLOADS, uid + ".mp4"), data)
+            _save_poster_jpeg(poster, os.path.join(UPLOADS, uid + ".jpg"))
+            entry = {"id": uid, "type": "video", "title": clean_title, "added": int(time.time())}
+            if clean_album and clean_album != PHONE_ALBUM:
+                entry["album"] = clean_album
+            if clean_artist:
+                entry["artist"] = clean_artist
+            if clean_date:
+                entry["date"] = clean_date
+            if clean_fit != "auto":
+                entry["fit"] = clean_fit
+            if clean_focal:
+                entry["focal"] = clean_focal
+            items = uploads_index()
+            items.append(entry)
+            uploads_save(items)
+        return entry
+
     with UPLOAD_DECODE_LOCK:
         try:
             im = Image.open(io.BytesIO(data))
         except UnidentifiedImageError as ex:
-            ext = os.path.splitext(name or "")[1].lower()
             if ext in (".heic", ".heif"):
                 raise RuntimeError("HEIC image could not be decoded on the EO1 — try uploading from Safari or as JPEG") from ex
             raise
+        if not clean_date:
+            clean_date = _extract_exif_date(im)
+        # Pixel Motion Photo: extract embedded MP4 if it is ready for native 1920x1080 H.264 playback
+        motion_mp4 = _extract_motion_mp4(data)
+        motion_playable = False
+        if motion_mp4:
+            mi = _mp4_info(motion_mp4)
+            motion_playable = mi["valid"] and mi["h264"] and mi["width"] == 1920 and mi["height"] == 1080
         if im.format == "JPEG":
             im.draft("RGB", (2560 * 2, 2560 * 2))
         im = ImageOps.exif_transpose(im) or im
@@ -673,7 +998,7 @@ def save_upload(data, name, album="", artist="", fit="auto", title=""):
             im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS, reducing_gap=3.0)
         with UPLOADS_LOCK:
             uid = "%d" % int(time.time() * 1000)
-            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")):
+            while os.path.exists(os.path.join(UPLOADS, uid + ".jpg")) or os.path.exists(os.path.join(UPLOADS, uid + ".mp4")):
                 uid = "%d" % (int(uid) + 1)
             path = os.path.join(UPLOADS, uid + ".jpg")
             tmp = path + ".tmp"
@@ -688,19 +1013,20 @@ def save_upload(data, name, album="", artist="", fit="auto", title=""):
                 except OSError:
                     pass
                 raise
-            clean_title = _clean_text(title, 80) or _clean_text(
-                os.path.splitext(os.path.basename(name or ""))[0].replace("_", " "), 80
-            ) or "From your phone"
-            clean_album = _clean_text(album, 60)
-            clean_artist = _clean_text(artist, 80)
-            clean_fit = _clean_fit(fit)
             entry = {"id": uid, "title": clean_title, "added": int(time.time())}
+            if motion_playable:
+                _write_atomic(os.path.join(UPLOADS, uid + ".mp4"), motion_mp4)
+                entry["type"] = "video"
             if clean_album and clean_album != PHONE_ALBUM:
                 entry["album"] = clean_album
             if clean_artist:
                 entry["artist"] = clean_artist
+            if clean_date:
+                entry["date"] = clean_date
             if clean_fit != "auto":
                 entry["fit"] = clean_fit
+            if clean_focal:
+                entry["focal"] = clean_focal
             items = uploads_index()
             items.append(entry)
             uploads_save(items)
@@ -720,10 +1046,11 @@ def bulk_uploads(ids, action, album="", fit="auto"):
             for e in items:
                 if e.get("id") in wanted:
                     changed += 1
-                    try:
-                        os.remove(os.path.join(UPLOADS, e["id"] + ".jpg"))
-                    except OSError:
-                        pass
+                    for ext in (".jpg", ".mp4"):
+                        try:
+                            os.remove(os.path.join(UPLOADS, e["id"] + ext))
+                        except OSError:
+                            pass
                 else:
                     keep.append(e)
             if changed:
@@ -748,6 +1075,197 @@ def bulk_uploads(ids, action, album="", fit="auto"):
         if changed:
             uploads_save(items)
         return changed
+
+
+def rename_upload_album(old_name, new_name):
+    """Rename a custom upload album across all matching photos and active album filter. Returns updated count."""
+    old_clean = _clean_text(old_name, 60)
+    new_clean = _clean_text(new_name, 60)
+    if not old_clean or old_clean == PHONE_ALBUM or not new_clean or old_clean == new_clean:
+        return 0
+    with UPLOADS_LOCK:
+        items = uploads_index()
+        changed = 0
+        for e in items:
+            if e.get("album") == old_clean:
+                changed += 1
+                if new_clean == PHONE_ALBUM:
+                    e.pop("album", None)
+                else:
+                    e["album"] = new_clean
+        if changed:
+            uploads_save(items)
+    if changed:
+        with SETTINGS_LOCK:
+            cur = load_settings()
+            albs = cur.get("albums")
+            if isinstance(albs, list) and old_clean in albs:
+                mapped = [new_clean if a == old_clean else a for a in albs]
+                cur["albums"] = list(dict.fromkeys(mapped))
+                save_settings(cur)
+    return changed
+
+
+def reorder_uploads(order_ids):
+    """Reorder uploaded photos according to order_ids (subset-safe: only reorders slots of the listed IDs)."""
+    wanted = [str(i) for i in order_ids if isinstance(i, str) and i.isdigit()]
+    if not wanted:
+        return False
+    with UPLOADS_LOCK:
+        items = uploads_index()
+        by_id = {e.get("id"): e for e in items}
+        ordered = [by_id[i] for i in wanted if i in by_id]
+        if len(ordered) < 2:
+            return False
+        wanted_set = {e["id"] for e in ordered}
+        it = iter(ordered)
+        merged = [next(it) if e.get("id") in wanted_set else e for e in items]
+        uploads_save(merged)
+        return True
+
+
+class _ChunkedWriter:
+    """Minimal HTTP/1.1 Transfer-Encoding: chunked writer for streaming large backups with O(1) RAM."""
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+
+    def write(self, data):
+        if data:
+            self.wfile.write(("%x\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self):
+        self.wfile.flush()
+
+    def finish(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+
+_BACKUP_MEDIA_RE = re.compile(r"^uploads/[0-9]+\.(jpg|mp4)$")
+
+
+def build_backup_tar(fileobj, include_photos=True):
+    """Stream an EO1bian backup .tar.gz (settings, hidden list, eo1.conf, and optionally all uploads) into fileobj."""
+    import tarfile
+    meta = json.dumps({
+        "format": 1,
+        "version": VERSION,
+        "hostname": socket.gethostname(),
+        "created": int(time.time()),
+        "include_photos": bool(include_photos),
+    }, indent=2).encode("utf-8")
+    with tarfile.open(fileobj=fileobj, mode="w|gz", compresslevel=1) as tf:
+        def _add_bytes(arcname, raw):
+            ti = tarfile.TarInfo(arcname)
+            ti.size = len(raw)
+            ti.mtime = int(time.time())
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(raw))
+
+        def _add_file(path, arcname):
+            if os.path.isfile(path):
+                tf.add(path, arcname=arcname, recursive=False)
+
+        _add_bytes("backup-meta.json", meta)
+        with SETTINGS_LOCK:
+            _add_file(SETTINGS, "settings.json")
+        with HIDDEN_LOCK:
+            _add_file(HIDDEN, "hidden.json")
+        _add_file(CONF, "eo1.conf")
+        if include_photos:
+            with UPLOADS_LOCK:
+                items = uploads_index()
+                _add_file(os.path.join(UPLOADS, "index.json"), "uploads/index.json")
+                for e in items:
+                    uid = str(e.get("id") or "")
+                    if not uid.isdigit():
+                        continue
+                    for ext in (".jpg", ".mp4"):
+                        p = os.path.join(UPLOADS, uid + ext)
+                        if os.path.isfile(p):
+                            _add_file(p, "uploads/" + uid + ext)
+
+
+def restore_backup_tar(tar_path):
+    """Validate and atomically restore settings.json, hidden.json, and uploads/* from a backup .tar.gz archive.
+    Leaves active eo1.conf Wi-Fi credentials untouched so a restore cannot lock out network access."""
+    import shutil
+    import tarfile
+    restored = {"settings": False, "hidden": False, "uploads": 0}
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members or len(members) > 5000:
+            raise ValueError("backup archive is empty or has too many entries")
+        # First pass: strict security validation of every archive member before writing anything
+        by_name = {}
+        for m in members:
+            name = m.name.lstrip("./")
+            if not name or name.startswith("/") or ".." in name.split("/") or not m.isfile():
+                raise ValueError("unsupported or unsafe entry in backup: %s" % m.name)
+            if name not in ("backup-meta.json", "settings.json", "hidden.json", "eo1.conf", "uploads/index.json") \
+                    and not _BACKUP_MEDIA_RE.fullmatch(name):
+                raise ValueError("unexpected entry in backup: %s" % name)
+            if m.size > 64 * 1024 * 1024:
+                raise ValueError("entry too large in backup: %s" % name)
+            by_name[name] = m
+
+        if "backup-meta.json" in by_name:
+            meta = json.loads(tf.extractfile(by_name["backup-meta.json"]).read().decode("utf-8"))
+            if not isinstance(meta, dict) or meta.get("format") != 1:
+                raise ValueError("unsupported backup format")
+
+        if "settings.json" in by_name:
+            raw_s = json.loads(tf.extractfile(by_name["settings.json"]).read().decode("utf-8"))
+            if not isinstance(raw_s, dict):
+                raise ValueError("settings.json in backup is not a JSON object")
+            os.makedirs(os.path.dirname(SETTINGS) or ".", exist_ok=True)
+            with SETTINGS_LOCK:
+                save_settings(raw_s)
+            restored["settings"] = True
+            # Reload in-memory dark-sleep and auto-brightness range settings
+            sd = raw_s.get("darkSleep")
+            if isinstance(sd, dict):
+                if "enabled" in sd:
+                    DARK_CFG["enabled"] = bool(sd["enabled"])
+                if isinstance(sd.get("lux"), (int, float)) and not isinstance(sd.get("lux"), bool):
+                    DARK_CFG["lux"] = max(0.5, min(20.0, float(sd["lux"])))
+                if isinstance(sd.get("delay"), (int, float)) and not isinstance(sd.get("delay"), bool):
+                    DARK_CFG["delay"] = max(30, min(1800, int(sd["delay"])))
+            sa = raw_s.get("auto")
+            if isinstance(sa, dict):
+                for k in ("min", "max", "offset"):
+                    if k in sa and isinstance(sa[k], (int, float)) and not isinstance(sa[k], bool):
+                        AUTO[k] = int(sa[k])
+
+        if "hidden.json" in by_name:
+            raw_h = json.loads(tf.extractfile(by_name["hidden.json"]).read().decode("utf-8"))
+            if not isinstance(raw_h, list):
+                raise ValueError("hidden.json in backup is not a JSON list")
+            os.makedirs(os.path.dirname(HIDDEN) or ".", exist_ok=True)
+            with HIDDEN_LOCK:
+                hidden_save(raw_h)
+            restored["hidden"] = True
+
+        if "uploads/index.json" in by_name:
+            raw_u = json.loads(tf.extractfile(by_name["uploads/index.json"]).read().decode("utf-8"))
+            if not isinstance(raw_u, list) or not all(isinstance(e, dict) and str(e.get("id", "")).isdigit() for e in raw_u):
+                raise ValueError("uploads/index.json in backup is invalid")
+            os.makedirs(UPLOADS, exist_ok=True)
+            with UPLOADS_LOCK:
+                for name, m in by_name.items():
+                    if _BACKUP_MEDIA_RE.fullmatch(name):
+                        dst = os.path.join(UPLOADS, os.path.basename(name))
+                        tmp = dst + ".tmp"
+                        with tf.extractfile(m) as src, open(tmp, "wb") as out:
+                            shutil.copyfileobj(src, out, 65536)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        os.replace(tmp, dst)
+                uploads_save(raw_u)
+                restored["uploads"] = len(raw_u)
+    return restored
 
 
 HIDDEN = "/media/eo1gallery/hidden.json"        # items hidden from the phone: [{"id", "title"}], kept on the frame
@@ -1596,26 +2114,131 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(403, "That code is not valid (any more): start again on the control page")
             ok, msg = pairing.add(body)
             return self.reply(200 if ok else 400, msg)
-        if u.path == "/upload":                   # a picture from the control page: the raw file as the body
+        if u.path == "/upload":                   # a picture or short H.264 MP4 video from phone / Mac
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
             c = conf()
             if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
                 return self.reply(403, "Invalid token")
-            if not 0 < n <= 40_000_000:
-                return self.reply(413, "picture too large (40 MB max)")
-            data = self.rfile.read(n)
+            if not 0 < n <= 60_000_000:
+                return self.reply(413, "file too large (60 MB max)")
+            body = self.rfile.read(n)
+            ctype = self.headers.get("Content-Type", "")
+            poster = None
+            name = q.get("name", "")
+            if "multipart/form-data" in ctype.lower():
+                fields, files = _parse_multipart(ctype, body)
+                for fk, fv in fields.items():
+                    if fk not in q:
+                        q[fk] = fv
+                data = None
+                for field, fname, _, fdata in files:
+                    if field == "poster":
+                        poster = fdata
+                    elif data is None:
+                        data = fdata
+                        if not name and fname:
+                            name = fname
+                if not data:
+                    return self.reply(400, "no file in upload")
+            else:
+                data = body
+            focal = (q["fx"], q["fy"]) if ("fx" in q and "fy" in q) else None
             try:
                 e = save_upload(
-                    data, q.get("name", ""),
+                    data, name,
                     album=q.get("album", ""),
                     artist=q.get("artist", ""),
                     fit=q.get("fit", "auto"),
                     title=q.get("title", ""),
+                    date=q.get("date", ""),
+                    focal=focal,
+                    poster=poster,
                 )
                 end_welcome()
                 return self.reply(200, "Saved: " + e["title"], {"upload": e})
             except Exception as ex:  # noqa - not a picture, storage missing
                 return self.reply(400, "Could not save the picture: %s" % ex)
+        if u.path == "/share":                    # Android PWA Web Share Target (Share -> EO1)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+            c = conf()
+            if not 0 < n <= 60_000_000:
+                return self.reply(413, "share too large (60 MB max)")
+            body = self.rfile.read(n)
+            ctype = self.headers.get("Content-Type", "")
+            fields, files = _parse_multipart(ctype, body)
+            tok = q.get("token") or fields.get("token") or self.headers.get("X-EO1-Token") or ""
+            if not tok:
+                raw_cookie = self.headers.get("Cookie", "")
+                for part in raw_cookie.split(";"):
+                    if "=" in part:
+                        ck, cv = part.strip().split("=", 1)
+                        if ck == "eo1_token":
+                            tok = urllib.parse.unquote(cv)
+                            break
+            if c.get("token") and not hmac.compare_digest(tok, c["token"]):
+                return self.reply(403, "Invalid token")
+            saved = []
+            alb = _clean_text(fields.get("album", ""), 60)
+            title_hint = _clean_text(fields.get("title", ""), 80)
+            for idx, (_, fname, _, fdata) in enumerate(files):
+                if not fdata:
+                    continue
+                try:
+                    e = save_upload(fdata, fname or ("shared-%d.jpg" % (idx + 1)),
+                                    album=alb, title=title_hint if len(files) == 1 else "")
+                    saved.append(e)
+                except Exception:  # noqa: BLE001 - skip unsupported files in multi-share
+                    pass
+            if not saved:
+                return self.reply(400, "No supported pictures in share")
+            end_welcome()
+            if "application/json" in (self.headers.get("Accept") or "").lower():
+                return self.reply(200, "Added %d" % len(saved), {"count": len(saved), "uploads": saved})
+            self.send_response(303)
+            self.send_header("Location", "/?shared=%d" % len(saved))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if u.path == "/restore":                  # restore settings, hidden list, and uploads from a backup .tar.gz
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+            c = conf()
+            if c.get("token") and not hmac.compare_digest(q.get("token", ""), c["token"]):
+                return self.reply(403, "Invalid token")
+            if not 0 < n <= 512 * 1024 * 1024:
+                self.close_connection = True
+                return self.reply(413, "backup too large (512 MB max)")
+            stage_dir = os.path.dirname(SETTINGS) or "/tmp"
+            os.makedirs(stage_dir, exist_ok=True)
+            stage_path = os.path.join(stage_dir, ".restore-%d.tar.gz.tmp" % int(time.time() * 1000))
+            try:
+                rem = n
+                with open(stage_path, "wb") as sf:
+                    while rem > 0:
+                        chunk = self.rfile.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        sf.write(chunk)
+                        rem -= len(chunk)
+                if rem != 0:
+                    return self.reply(400, "incomplete backup upload")
+                res = restore_backup_tar(stage_path)
+                WEATHER_NOW.set()
+                player_local_cmd("refresh")
+                parts = []
+                if res["settings"]:
+                    parts.append("settings")
+                if res["uploads"]:
+                    parts.append("%d %s" % (res["uploads"], "picture" if res["uploads"] == 1 else "pictures"))
+                if res["hidden"]:
+                    parts.append("hidden list")
+                return self.reply(200, "Restored " + (", ".join(parts) or "backup"), {"restored": res})
+            except Exception as ex:  # noqa: BLE001
+                return self.reply(400, "Could not restore backup: %s" % ex)
+            finally:
+                try:
+                    os.unlink(stage_path)
+                except OSError:
+                    pass
         if n >= 65536:
             self.close_connection = True
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"), keep_blank_values=True) if 0 < n < 65536 else {}
@@ -1655,8 +2278,9 @@ class H(BaseHTTPRequestHandler):
                 pass
         if u.path in PAGE_FILES:
             path, ctype = PAGE_FILES[u.path]
+            cache = "no-cache" if u.path == "/sw.js" else "public, max-age=604800, immutable"
             try:
-                return self._reply_static(path, ctype, "public, max-age=604800, immutable")
+                return self._reply_static(path, ctype, cache)
             except OSError:
                 return self.reply(404, "Not found")
         if u.path.startswith("/fonts/preview/"):  # tiny subsetted fonts for control.html's 3 font-picker buttons
@@ -1786,6 +2410,10 @@ class H(BaseHTTPRequestHandler):
                 "titleStyle": settings.get("titleStyle", "caption"),
                 "clock": settings.get("clock", "off"),
                 "clock24h": bool(settings.get("clock24h")),
+                "clockDate": bool(settings.get("clockDate")),
+                "nightShift": settings.get("nightShift") or {"mode": "off", "strength": "warm", "start": "20:00", "end": "07:00", "lux": 25},
+                "weather": dict(settings.get("weather") or {"enabled": False, "unit": "f", "place": ""},
+                                current=read_weather_cache()),
                 "edges": settings.get("edges", "blur"),
                 "rotate": effective_rotate(c),
                 "pinned": bool(settings.get("pinned")),
@@ -1855,7 +2483,7 @@ class H(BaseHTTPRequestHandler):
                 buf = io.BytesIO()
                 im.save(buf, "JPEG", quality=75, optimize=True, progressive=True)
             return self.reply(200, "", ctype="image/jpeg", body=buf.getvalue(), cache=cache, etag=etag)
-        if cmd == "updateUpload":                # edit title, artist, album, or per-image fit on an uploaded photo
+        if cmd == "updateUpload":                # edit title, artist, date, album, fit, or focal point on an upload
             uid = q.get("id", "")
             if not uid.isdigit():
                 return self.reply(400, "id")
@@ -1878,6 +2506,12 @@ class H(BaseHTTPRequestHandler):
                         found["artist"] = a
                     else:
                         found.pop("artist", None)
+                if "date" in q:
+                    dt = _clean_text(q["date"], 40)
+                    if dt:
+                        found["date"] = dt
+                    else:
+                        found.pop("date", None)
                 if "album" in q:
                     alb = _clean_text(q["album"], 60)
                     if alb and alb != PHONE_ALBUM:
@@ -1890,9 +2524,40 @@ class H(BaseHTTPRequestHandler):
                         found["fit"] = ft
                     else:
                         found.pop("fit", None)
+                if q.get("resetFocal") in ("1", "true", "yes"):
+                    found.pop("focal", None)
+                elif "fx" in q and "fy" in q:
+                    fc = _clean_focal(q["fx"], q["fy"])
+                    if fc:
+                        found["focal"] = fc
+                    else:
+                        found.pop("focal", None)
                 uploads_save(items)
             player_local_cmd("refresh")
             return self.reply(200, "Saved: " + found.get("title", ""), {"upload": found})
+        if cmd == "renameAlbum":                 # rename a custom uploaded album across all its photos
+            old_alb = _clean_text(q.get("old", ""), 60)
+            new_alb = _clean_text(q.get("new", ""), 60)
+            if not old_alb or old_alb == PHONE_ALBUM:
+                return self.reply(400, "cannot rename the default album")
+            if not new_alb:
+                return self.reply(400, "new album name required")
+            n = rename_upload_album(old_alb, new_alb)
+            if not n:
+                return self.reply(404, "no pictures in that album")
+            player_local_cmd("refresh")
+            return self.reply(200, 'Renamed "%s" to "%s"' % (old_alb, new_alb), {"count": n, "album": new_alb})
+        if cmd == "reorderUploads":              # manual display order for uploaded photos (used when Shuffle is off)
+            try:
+                order = json.loads(q.get("order", "[]"))
+                if not isinstance(order, list) or len(order) > 1000:
+                    raise ValueError
+            except ValueError:
+                return self.reply(400, "order: JSON array of picture ids")
+            if not reorder_uploads(order):
+                return self.reply(400, "need at least 2 matching pictures to reorder")
+            player_local_cmd("refresh")
+            return self.reply(200, "Order saved")
         if cmd == "bulkUploads":                 # multi-select move to album, change fit, or delete uploaded photos
             action = q.get("action", "")
             if action not in ("move", "fit", "delete"):
@@ -1990,9 +2655,9 @@ class H(BaseHTTPRequestHandler):
                     if q["font"] not in ("sans", "eo", "serif"):
                         return self.reply(400, "font: sans, eo or serif")
                     cur["font"] = q["font"]
-                elif q.get("edges"):                   # around pictures: blur, mat, black, or fill (smart crop)
-                    if q["edges"] not in ("blur", "mat", "black", "fill"):
-                        return self.reply(400, "edges: blur, mat, black or fill")
+                elif q.get("edges"):                   # around pictures: blur, mat, paper, black, or fill (smart crop)
+                    if q["edges"] not in ("blur", "mat", "paper", "black", "fill"):
+                        return self.reply(400, "edges: blur, mat, paper, black or fill")
                     cur["edges"] = q["edges"]
                 elif q.get("style"):                   # title overlay style: caption or placard
                     if q["style"] not in ("caption", "placard"):
@@ -2004,11 +2669,83 @@ class H(BaseHTTPRequestHandler):
                     cur["clock"] = q["clock"]
                 elif "clock24h" in q:
                     cur["clock24h"] = q["clock24h"].lower() in ("on", "1", "true", "yes", "24")
+                elif "clockDate" in q:
+                    cur["clockDate"] = q["clockDate"].lower() in ("on", "1", "true", "yes")
                 else:
                     cur["titles"] = q.get("value", "on").lower() in ("on", "1", "true", "yes")
                 save_settings(cur)
             player_local_cmd("refresh")           # redraw the picture on screen immediately
             return self.reply(200, "Display updated")
+        if cmd == "nightShift":                  # evening warm color shift (off, schedule, or auto on dim lux)
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                ns = dict(cur.get("nightShift") or {"mode": "off", "strength": "warm", "start": "20:00", "end": "07:00", "lux": 25})
+                if "mode" in q:
+                    m = q["mode"].strip().lower()
+                    if m not in ("off", "schedule", "auto"):
+                        return self.reply(400, "mode: off, schedule or auto")
+                    ns["mode"] = m
+                if "strength" in q:
+                    s = q["strength"].strip().lower()
+                    if s not in ("gentle", "warm", "candle"):
+                        return self.reply(400, "strength: gentle, warm or candle")
+                    ns["strength"] = s
+                for key in ("start", "end"):
+                    if key in q and q[key]:
+                        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", q[key]):
+                            return self.reply(400, key + ": HH:MM")
+                        ns[key] = q[key]
+                if q.get("lux") not in (None, ""):
+                    try:
+                        ns["lux"] = max(2, min(200, int(round(float(q["lux"])))))
+                    except ValueError:
+                        return self.reply(400, "lux must be a number")
+                cur["nightShift"] = ns
+                save_settings(cur)
+            player_local_cmd("refresh")
+            lbl = {"off": "Night Shift off", "schedule": "Night Shift scheduled (%s–%s)" % (ns["start"], ns["end"]),
+                   "auto": "Night Shift auto (≤ %d lx)" % ns["lux"]}[ns["mode"]]
+            return self.reply(200, lbl, {"nightShift": ns})
+        if cmd == "weatherSearch":               # look up city lat/lon for optional corner-clock weather
+            try:
+                results = weather_search(q.get("q", ""))
+                return self.reply(200, "ok", {"results": results})
+            except Exception as ex:  # noqa: BLE001
+                return self.reply(502, "Could not search locations: %s" % ex)
+        if cmd == "weather":                     # configure optional Open-Meteo local weather on corner clock
+            with SETTINGS_LOCK:
+                cur = load_settings()
+                wx = dict(cur.get("weather") or {"enabled": False, "unit": "f", "place": ""})
+                if "enabled" in q:
+                    wx["enabled"] = q["enabled"].lower() in ("on", "1", "true", "yes")
+                if "unit" in q:
+                    u = q["unit"].strip().lower()
+                    if u not in ("f", "c"):
+                        return self.reply(400, "unit: f or c")
+                    wx["unit"] = u
+                if "place" in q:
+                    wx["place"] = _clean_text(q["place"], 80)
+                if q.get("lat") not in (None, "") and q.get("lon") not in (None, ""):
+                    try:
+                        lat, lon = float(q["lat"]), float(q["lon"])
+                        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                            raise ValueError
+                        wx["lat"], wx["lon"] = round(lat, 4), round(lon, 4)
+                    except ValueError:
+                        return self.reply(400, "invalid lat/lon")
+                cur["weather"] = wx
+                save_settings(cur)
+            fetched = None
+            if wx.get("enabled") and wx.get("lat") is not None and wx.get("lon") is not None:
+                try:
+                    fetched = fetch_weather(wx["lat"], wx["lon"], wx.get("unit", "f"))
+                except Exception:  # noqa: BLE001 - background thread retries later
+                    WEATHER_NOW.set()
+            else:
+                WEATHER_NOW.set()
+            player_local_cmd("refresh")
+            msg = ("Weather: " + fetched["text"]) if fetched else ("Weather on" if wx.get("enabled") else "Weather off")
+            return self.reply(200, msg, {"weather": dict(wx, current=fetched or read_weather_cache())})
         if cmd in ("hide", "unhide"):
             # hide an item of the frame's own slideshow (GitHub gallery, server copy, uploads) without deleting it
             # anywhere: kept on the frame, works offline. id = the player's item id ("local-..."), or the
@@ -2089,10 +2826,11 @@ class H(BaseHTTPRequestHandler):
                 keep = [e for e in items if e["id"] != q.get("id")]
                 if len(keep) == len(items):
                     return self.reply(404, "no such picture")
-                try:
-                    os.remove(os.path.join(UPLOADS, q.get("id") + ".jpg"))
-                except OSError:
-                    pass
+                for ext in (".jpg", ".mp4"):
+                    try:
+                        os.remove(os.path.join(UPLOADS, q.get("id") + ext))
+                    except OSError:
+                        pass
                 uploads_save(keep)
             return self.reply(200, "Deleted")
         if cmd == "setTime":
@@ -2532,6 +3270,24 @@ class H(BaseHTTPRequestHandler):
             unit = "eo1-player" if os.path.exists("/run/eo1-player-native") else "eo1-kiosk"
             sh("systemctl restart " + unit)
             return self.reply(200, "Restarting " + unit)
+        if cmd == "backup":                      # stream settings, hidden list, eo1.conf, and optionally all uploads
+            include_photos = q.get("photos", "1").lower() not in ("0", "false", "no", "off")
+            safe_host = re.sub(r"[^A-Za-z0-9_.-]+", "-", socket.gethostname()) or "eo1"
+            stamp = time.strftime("%Y-%m-%d")
+            kind = "full" if include_photos else "settings"
+            fname = "%s-backup-%s-%s.tar.gz" % (safe_host, kind, stamp)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            cw = _ChunkedWriter(self.wfile)
+            build_backup_tar(cw, include_photos=include_photos)
+            cw.finish()
+            return
         if cmd == "log":
             _, out, _ = sh("journalctl -b --no-pager -n 300", timeout=20)
             return self.reply(200, "", ctype="text/plain; charset=utf-8", body=out.encode())
@@ -2815,6 +3571,7 @@ def main():
     threading.Thread(target=clock_thread, daemon=True).start()
     threading.Thread(target=auto_thread, daemon=True).start()
     threading.Thread(target=schedule_thread, daemon=True).start()
+    threading.Thread(target=weather_thread, daemon=True).start()
     threading.Thread(target=welcome_upload_thread, daemon=True).start()
     # the live remote: started a little later, once this agent answers on its own port
     threading.Timer(5, ntfyremote.start, args=(local_api, lambda w: panel_shot(w, 70, True, conf()))).start()

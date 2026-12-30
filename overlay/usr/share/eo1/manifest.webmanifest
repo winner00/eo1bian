@@ -9,5 +9,20 @@
   "icons": [
     {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
     {"src": "/icon.png", "sizes": "512x512", "type": "image/png"}
-  ]
+  ],
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "album",
+      "files": [
+        {
+          "name": "media",
+          "accept": ["image/*", "video/mp4", "video/quicktime", ".jpg", ".jpeg", ".png", ".webp", ".heic", ".mp4", ".mov"]
+        }
+      ]
+    }
+  }
 }

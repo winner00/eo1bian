@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Send photos or short videos from macOS / Linux straight to an EO1bian frame.
+
+Usage:
+  eo1-send photo.jpg [more...]                   # upload full-quality photos (EXIF preserved)
+  eo1-send --album Canada *.jpg                  # upload into a named album
+  eo1-send --show sunset.jpg                     # upload and show immediately on the EO1
+  eo1-send clip.mov                              # auto-transcodes to 1920x1080 H.264 MP4 + poster if ffmpeg is installed
+  eo1-send --backup eo1-backup.tar.gz            # download a full EO1 config + photos backup archive
+
+Environment:
+  EO1_HOST   default: eo1.local:2324
+  EO1_TOKEN  default: eo1
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
+HEIC_EXTS = {".heic", ".heif"}
+
+
+def api_base(host):
+    h = host.strip().rstrip("/")
+    if not h.startswith(("http://", "https://")):
+        if ":" not in h:
+            h += ":2324"
+        h = "http://" + h
+    return h
+
+
+def api_get_json(base, token, cmd, params=None):
+    q = {"cmd": cmd, "token": token}
+    if params:
+        q.update(params)
+    url = base + "/?" + urllib.parse.urlencode(q)
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def build_multipart(fields, files):
+    """Build multipart/form-data body using stdlib only. files = [(field, filename, ctype, bytes)]."""
+    boundary = "eo1-" + uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n".encode("utf-8")
+        )
+    for field, fname, ctype, data in files:
+        safe = os.path.basename(fname).replace('"', "_")
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field}"; filename="{safe}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n".encode("utf-8")
+            + data
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(parts)
+
+
+def convert_heic_mac(src, tmpdir):
+    """On macOS, use built-in sips to convert HEIC/HEIF -> full-quality JPEG (preserving EXIF)."""
+    if not shutil.which("sips"):
+        return src
+    dst = os.path.join(tmpdir, os.path.splitext(os.path.basename(src))[0] + ".jpg")
+    r = subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", src, "--out", dst],
+                       capture_output=True)
+    return dst if r.returncode == 0 and os.path.exists(dst) else src
+
+
+def transcode_video(src, rotate, tmpdir):
+    """Transcode any video to exact EO1 panel 1920x1080 H.264 High@4.0 CRF 19 + poster JPEG via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return src, None
+    stem = os.path.splitext(os.path.basename(src))[0]
+    out_mp4 = os.path.join(tmpdir, stem + ".mp4")
+    out_jpg = os.path.join(tmpdir, stem + ".jpg")
+    # Frame viewport matches the EO1's active orientation, then rotates into the 1920x1080 panel
+    if rotate in (90, 270):
+        vf_view = "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black"
+        vf_rot = ",transpose=1" if rotate == 90 else ",transpose=2"
+    else:
+        vf_view = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"
+        vf_rot = ",hflip,vflip" if rotate == 180 else ""
+    vf = vf_view + vf_rot + ",format=yuv420p"
+    r = subprocess.run(
+        [ffmpeg, "-y", "-i", src, "-an", "-vf", vf,
+         "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.0", "-crf", "19",
+         "-movflags", "+faststart", out_mp4],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg transcode failed: " + r.stderr.strip().splitlines()[-1])
+    subprocess.run(
+        [ffmpeg, "-y", "-i", src, "-frames:v", "1", "-vf", vf_view, "-q:v", "3", out_jpg],
+        capture_output=True,
+    )
+    return out_mp4, (out_jpg if os.path.exists(out_jpg) else None)
+
+
+def upload_file(base, token, path, album="", artist="", title="", fit="auto", rotate=90):
+    ext = os.path.splitext(path)[1].lower()
+    qs = {"token": token, "name": os.path.basename(path)}
+    if album:
+        qs["album"] = album
+    if artist:
+        qs["artist"] = artist
+    if title:
+        qs["title"] = title
+    if fit and fit != "auto":
+        qs["fit"] = fit
+
+    with tempfile.TemporaryDirectory(prefix="eo1-send-") as tmp:
+        if ext in VIDEO_EXTS:
+            mp4_path, poster_path = transcode_video(path, rotate, tmp)
+            qs["name"] = os.path.splitext(os.path.basename(path))[0] + ".mp4"
+            files = [("file", qs["name"], "video/mp4", open(mp4_path, "rb").read())]
+            if poster_path:
+                files.append(("poster", "poster.jpg", "image/jpeg", open(poster_path, "rb").read()))
+            ctype, body = build_multipart({}, files)
+            headers = {"Content-Type": ctype}
+        else:
+            send_path = convert_heic_mac(path, tmp) if ext in HEIC_EXTS else path
+            body = open(send_path, "rb").read()
+            headers = {"Content-Type": "application/octet-stream"}
+
+    url = base + "/upload?" + urllib.parse.urlencode(qs)
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def download_backup(base, token, out_path):
+    url = base + "/?" + urllib.parse.urlencode({"cmd": "backup", "token": token})
+    with urllib.request.urlopen(url, timeout=180) as r, open(out_path, "wb") as f:
+        shutil.copyfileobj(r, f, 65536)
+    print(f"Saved EO1 backup to {out_path} ({os.path.getsize(out_path) / (1024 * 1024):.1f} MB)")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Send photos or videos to your EO1bian frame.")
+    p.add_argument("files", nargs="*", help="Image or video files to upload")
+    p.add_argument("--host", default=os.environ.get("EO1_HOST", "eo1.local:2324"), help="EO1 host[:port] (default: eo1.local:2324)")
+    p.add_argument("--token", default=os.environ.get("EO1_TOKEN", "eo1"), help="EO1 access token (default: eo1)")
+    p.add_argument("--album", default="", help="Album name (omit for Your pictures)")
+    p.add_argument("--title", default="", help="Custom title (single-file uploads)")
+    p.add_argument("--artist", default="", help="Artist / subtitle")
+    p.add_argument("--fit", choices=("auto", "contain", "cover"), default="auto", help="Per-image framing override")
+    p.add_argument("--show", action="store_true", help="Show the uploaded picture on the EO1 immediately")
+    p.add_argument("--backup", metavar="FILE.tar.gz", help="Download a full EO1 backup archive instead of uploading")
+    args = p.parse_args()
+
+    base = api_base(args.host)
+    if args.backup:
+        download_backup(base, args.token, args.backup)
+        return
+
+    if not args.files:
+        p.error("provide at least one file (or --backup FILE.tar.gz)")
+
+    rotate = 90
+    try:
+        st = api_get_json(base, args.token, "status")
+        if st.get("rotate") in (0, 90, 180, 270):
+            rotate = int(st["rotate"])
+    except Exception:
+        pass
+
+    last_id = None
+    ok = 0
+    for path in args.files:
+        if not os.path.isfile(path):
+            print(f"Skipping (not a file): {path}", file=sys.stderr)
+            continue
+        try:
+            res = upload_file(
+                base, args.token, path,
+                album=args.album, artist=args.artist,
+                title=args.title if len(args.files) == 1 else "",
+                fit=args.fit, rotate=rotate,
+            )
+            up = res.get("upload") or {}
+            last_id = up.get("id")
+            ok += 1
+            print(f"Uploaded: {up.get('title', os.path.basename(path))}" + (f" [{args.album}]" if args.album else ""))
+        except urllib.error.HTTPError as e:
+            msg = e.read().decode("utf-8", "replace")
+            print(f"Failed ({path}): HTTP {e.code} {msg}", file=sys.stderr)
+        except Exception as e:
+            print(f"Failed ({path}): {e}", file=sys.stderr)
+
+    if args.show and last_id:
+        try:
+            api_get_json(base, args.token, "show", {"id": "local-up-" + str(last_id)})
+            print("Now showing on EO1.")
+        except Exception as e:
+            print(f"Uploaded, but could not trigger show: {e}", file=sys.stderr)
+
+    if ok == 0:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
